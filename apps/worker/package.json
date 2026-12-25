@@ -1,0 +1,26 @@
+{
+  "name": "@flowforge/worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FlowForge AI BullMQ worker process connected to Valkey.",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "smoke": "tsx src/smoke-cli.ts"
+  },
+  "dependencies": {
+    "@flowforge/contracts": "workspace:*",
+    "@flowforge/database": "workspace:*",
+    "@flowforge/telemetry": "workspace:*",
+    "bullmq": "6.9.2",
+    "dotenv": "18.0.10",
+    "ioredis": "5.11.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@flowforge/test-utils": "workspace:*"
+  }
+}

@@ -1,0 +1,10 @@
+node_modules
+dist
+.next
+out
+coverage
+pnpm-lock.yaml
+packages/database/prisma/migrations
+packages/database/src/generated
+apps/web/next-env.d.ts
+docs/FlowForge_AI_Phase_1_Specification.md

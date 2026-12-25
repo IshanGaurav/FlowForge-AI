@@ -1,0 +1,52 @@
+{
+  "name": "flowforge-ai",
+  "private": true,
+  "version": "0.1.0",
+  "description": "FlowForge AI - Original Agentic Workflow and Execution Platform (Phase 2 Foundation)",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0",
+    "pnpm": ">=12.0.0 <13.0.0"
+  },
+  "scripts": {
+    "dev": "concurrently -n api,web,worker,scheduler -c blue,cyan,magenta,yellow \"pnpm --filter @flowforge/api dev\" \"pnpm --filter @flowforge/web dev\" \"pnpm --filter @flowforge/worker dev\" \"pnpm --filter @flowforge/scheduler dev\"",
+    "build:packages": "pnpm --filter \"./packages/*\" build",
+    "build:apps": "pnpm --filter \"./apps/*\" build",
+    "build": "pnpm run build:packages && pnpm run build:apps",
+    "lint": "eslint .",
+    "typecheck": "pnpm -r typecheck",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test",
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "infra:status": "docker compose ps",
+    "infra:logs": "docker compose logs --tail=100",
+    "infra:health": "docker compose ps --format table",
+    "db:generate": "pnpm --filter @flowforge/database db:generate",
+    "db:migrate": "pnpm --filter @flowforge/database db:migrate",
+    "db:migrate:deploy": "pnpm --filter @flowforge/database db:migrate:deploy",
+    "db:migrate:status": "pnpm --filter @flowforge/database db:migrate:status",
+    "db:seed": "pnpm --filter @flowforge/database db:seed",
+    "queue:smoke": "pnpm --filter @flowforge/worker smoke"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "@types/node": "24.19.5",
+    "@types/supertest": "7.2.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "concurrently": "10.1.0",
+    "dotenv": "18.0.10",
+    "eslint": "9.39.5",
+    "eslint-config-prettier": "10.2.0",
+    "globals": "16.4.0",
+    "prettier": "3.10.3",
+    "supertest": "7.3.2",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "@flowforge/database",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Server-only PostgreSQL database foundation powered by Prisma ORM 7.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "prisma",
+    "prisma.config.ts"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:generate": "prisma generate",
+    "db:migrate": "tsx src/run-prisma.ts migrate dev",
+    "db:migrate:deploy": "tsx src/run-prisma.ts migrate deploy",
+    "db:migrate:status": "tsx src/run-prisma.ts migrate status",
+    "db:seed": "tsx prisma/seed.ts"
+  },
+  "dependencies": {
+    "@flowforge/contracts": "workspace:*",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "dotenv": "18.0.10",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@flowforge/test-utils": "workspace:*",
+    "@types/pg": "8.23.1",
+    "prisma": "7.10.1"
+  }
+}
