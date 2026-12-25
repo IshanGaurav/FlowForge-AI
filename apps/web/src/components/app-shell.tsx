@@ -1,6 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type FormEvent, type ReactNode } from 'react';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
 import {
   Activity,
   CheckSquare,
@@ -8,86 +10,21 @@ import {
   GitBranch,
   KeyRound,
   LayoutDashboard,
+  LogOut,
   Menu,
   PlayCircle,
-  Settings,
+  Plus,
+  Users,
   X,
 } from 'lucide-react';
-import { getApiBaseUrl } from '@/lib/api-client';
+import { apiWorkspaces, ApiClientError, getApiBaseUrl } from '@/lib/api-client';
+import { useAuth } from '@/lib/auth-context';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { BackendStatusDashboard } from '@/components/backend-status-dashboard';
-
-type NavKey =
-  | 'dashboard'
-  | 'workflows'
-  | 'executions'
-  | 'approvals'
-  | 'credentials'
-  | 'observability'
-  | 'settings';
-
-interface NavItem {
-  readonly key: NavKey;
-  readonly label: string;
-  readonly icon: typeof LayoutDashboard;
-  readonly phaseLabel?: string;
-  readonly description?: string;
-}
-
-const NAV_ITEMS: readonly NavItem[] = [
-  { key: 'dashboard', label: 'System Dashboard', icon: LayoutDashboard },
-  {
-    key: 'workflows',
-    label: 'Workflows',
-    icon: GitBranch,
-    phaseLabel: 'Phase 5',
-    description:
-      'Draft authoring, DAG validation, React Flow canvas, and immutable published versions are scheduled for subsequent phases.',
-  },
-  {
-    key: 'executions',
-    label: 'Executions',
-    icon: PlayCircle,
-    phaseLabel: 'Phase 4',
-    description:
-      'Durable run timelines, node attempts, SSE live event streaming, cancellation, and safe reruns will appear here once the DAG engine is built.',
-  },
-  {
-    key: 'approvals',
-    label: 'Approvals',
-    icon: CheckSquare,
-    phaseLabel: 'Phase 8',
-    description:
-      'Atomic human-in-the-loop approval queues bound to exact proposed action hashes are planned after agent and connector foundations.',
-  },
-  {
-    key: 'credentials',
-    label: 'Credentials',
-    icon: KeyRound,
-    phaseLabel: 'Phase 6',
-    description:
-      'Encrypted AES-256-GCM workspace credential references and least-privilege connector configuration are not yet implemented.',
-  },
-  {
-    key: 'observability',
-    label: 'Observability',
-    icon: Activity,
-    phaseLabel: 'Phase 8',
-    description:
-      'Redacted execution logs, OpenTelemetry traces, quota tracking, and AI evaluation datasets belong to later phases.',
-  },
-  {
-    key: 'settings',
-    label: 'Settings',
-    icon: Settings,
-    phaseLabel: 'Phase 3',
-    description:
-      'Workspace membership management, RBAC policies, and quota settings depend on Phase 3 authentication and authorization.',
-  },
-];
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 
 function FlowForgeLogo() {
   return (
@@ -125,39 +62,85 @@ function FlowForgeLogo() {
   );
 }
 
-export function AppShell() {
-  const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [apiStatus, setApiStatus] = useState<'checking' | 'ready' | 'degraded' | 'offline'>(
-    'checking',
-  );
+interface AppShellProps {
+  title: string;
+  children: ReactNode;
+  statusBadge?: ReactNode;
+}
 
-  const selectedItem = NAV_ITEMS.find((item) => item.key === activeNav) ?? NAV_ITEMS[0]!;
+export function AppShell({ title, children, statusBadge }: AppShellProps) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const {
+    loading,
+    user,
+    workspaces,
+    activeWorkspace,
+    csrfToken,
+    sessionExpired,
+    setActiveWorkspaceId,
+    refreshSession,
+    logout,
+    can,
+  } = useAuth();
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsError, setNewWsError] = useState<string | null>(null);
+  const [creatingWs, setCreatingWs] = useState(false);
+
   const docsUrl = `${getApiBaseUrl()}/api/docs`;
 
-  const statusBadge = (() => {
-    switch (apiStatus) {
-      case 'ready':
-        return <Badge variant="teal">API Ready</Badge>;
-      case 'degraded':
-        return <Badge variant="amber">API Degraded</Badge>;
-      case 'offline':
-        return <Badge variant="rose">API Offline</Badge>;
-      default:
-        return <Badge variant="neutral">Checking API</Badge>;
+  const handleCreateWorkspace = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!csrfToken) return;
+    setNewWsError(null);
+    setCreatingWs(true);
+    try {
+      const created = await apiWorkspaces.create({ name: newWsName.trim() }, csrfToken);
+      await refreshSession();
+      setActiveWorkspaceId(created.id);
+      setNewWsName('');
+      setCreateOpen(false);
+    } catch (err) {
+      setNewWsError(err instanceof ApiClientError ? err.message : 'Failed to create workspace.');
+    } finally {
+      setCreatingWs(false);
     }
-  })();
-
-  const handleSelectNav = (key: NavKey) => {
-    setActiveNav(key);
-    setMobileMenuOpen(false);
   };
+
+  const handleLogout = async () => {
+    await logout();
+    router.push('/login');
+  };
+
+  const navItems = [
+    { href: '/', label: 'Dashboard', icon: LayoutDashboard, enabled: true },
+    { href: '/workflows', label: 'Workflows', icon: GitBranch, enabled: true },
+    {
+      href: '/members',
+      label: 'Members & RBAC',
+      icon: Users,
+      enabled: can('members:read'),
+      note: can('members:read') ? undefined : 'Owner',
+    },
+  ];
+
+  const plannedItems = [
+    { label: 'Executions', icon: PlayCircle, phase: 'Phase 4' },
+    { label: 'Approvals', icon: CheckSquare, phase: 'Phase 8' },
+    { label: 'Credentials', icon: KeyRound, phase: 'Phase 6' },
+    { label: 'Observability', icon: Activity, phase: 'Phase 8' },
+  ];
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between">
       <div>
         <div className="flex h-16 items-center justify-between border-b border-[#263042] px-4">
-          <FlowForgeLogo />
+          <Link href="/" className="focus:outline-none">
+            <FlowForgeLogo />
+          </Link>
           <Button
             variant="ghost"
             size="icon"
@@ -169,18 +152,66 @@ export function AppShell() {
           </Button>
         </div>
 
-        <nav aria-label="Primary navigation" className="space-y-1 p-3">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive = item.key === activeNav;
-            return (
+        {user && (
+          <div className="border-b border-[#263042] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="workspace-selector" className="uppercase tracking-wider text-[10px]">
+                Workspace
+              </Label>
               <button
-                key={item.key}
                 type="button"
-                onClick={() => handleSelectNav(item.key)}
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#f59e0b] hover:text-[#fbbf24] cursor-pointer"
+                aria-label="Create new workspace"
+              >
+                <Plus className="h-3 w-3" />
+                New
+              </button>
+            </div>
+            <select
+              id="workspace-selector"
+              value={activeWorkspace?.id ?? ''}
+              onChange={(e) => setActiveWorkspaceId(e.target.value)}
+              className="flex h-9 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2.5 text-xs text-[#eef2f7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f59e0b]/70"
+            >
+              {workspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.name} ({ws.role})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <nav aria-label="Primary navigation" className="space-y-1 p-3">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
+            if (!item.enabled && user) {
+              return (
+                <div
+                  key={item.href}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-sm text-[#475569]"
+                  title="Requires OWNER role"
+                >
+                  <span className="flex items-center gap-2.5 truncate">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.note && (
+                    <span className="font-mono-tech text-[10px] uppercase">{item.note}</span>
+                  )}
+                </div>
+              );
+            }
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                onClick={() => setMobileMenuOpen(false)}
                 aria-current={isActive ? 'page' : undefined}
                 className={cn(
-                  'flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-sm transition-colors cursor-pointer',
+                  'flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-sm transition-colors',
                   isActive
                     ? 'bg-[#1b2230] font-medium text-[#eef2f7] ring-1 ring-inset ring-[#344158]'
                     : 'text-[#94a3b8] hover:bg-[#151b26] hover:text-[#eef2f7]',
@@ -195,22 +226,66 @@ export function AppShell() {
                   />
                   <span className="truncate">{item.label}</span>
                 </span>
-                {item.phaseLabel && (
-                  <span className="font-mono-tech shrink-0 text-[10px] text-[#64748b]">
-                    {item.phaseLabel}
-                  </span>
-                )}
-              </button>
+              </Link>
+            );
+          })}
+
+          <div className="pt-4 pb-1 px-3 text-[10px] font-medium uppercase tracking-wider text-[#64748b]">
+            Planned Roadmap
+          </div>
+          {plannedItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <div
+                key={item.label}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-xs text-[#64748b]"
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                <span className="font-mono-tech text-[10px]">{item.phase}</span>
+              </div>
             );
           })}
         </nav>
       </div>
 
-      <div className="border-t border-[#263042] p-4 text-xs text-[#94a3b8]">
-        <p className="font-medium text-[#cbd5e1]">Development Shell</p>
-        <p className="mt-1 leading-relaxed">
-          Original modular platform baseline. No simulated workflow data or paid cloud services.
-        </p>
+      <div className="border-t border-[#263042] p-4 space-y-3 text-xs">
+        {user ? (
+          <>
+            <div className="space-y-0.5">
+              <p className="truncate font-medium text-[#eef2f7]" title={user.email}>
+                {user.email}
+              </p>
+              <p className="font-mono-tech text-[10px] text-[#94a3b8]">
+                Role: {activeWorkspace?.role ?? '—'}
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="w-full justify-center"
+              onClick={() => void handleLogout()}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign out
+            </Button>
+          </>
+        ) : (
+          <div className="flex flex-col gap-2">
+            <Link href="/login">
+              <Button variant="default" size="sm" className="w-full">
+                Sign in
+              </Button>
+            </Link>
+            <Link href="/register">
+              <Button variant="secondary" size="sm" className="w-full">
+                Create account
+              </Button>
+            </Link>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -247,24 +322,25 @@ export function AppShell() {
               <Menu className="h-5 w-5" />
             </Button>
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold text-[#eef2f7]">
-                {selectedItem.label}
-              </h1>
+              <h1 className="truncate text-sm font-semibold text-[#eef2f7]">{title}</h1>
               <p className="font-mono-tech hidden text-[11px] text-[#94a3b8] sm:block">
-                FlowForge AI · Phase 2 · Local Engineering Environment
+                FlowForge AI · Phase 3 · {activeWorkspace ? activeWorkspace.slug : 'Local Stack'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             {statusBadge}
+            <Badge variant="amber" className="hidden sm:inline-flex">
+              Phase 3
+            </Badge>
             <a
               href={docsUrl}
               target="_blank"
               rel="noreferrer"
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#263042] bg-[#151b26] px-3 text-xs font-medium text-[#cbd5e1] transition-colors hover:border-[#344158] hover:text-[#eef2f7]"
             >
-              OpenAPI Docs
+              OpenAPI
               <ExternalLink className="h-3.5 w-3.5" />
             </a>
           </div>
@@ -272,32 +348,77 @@ export function AppShell() {
 
         <main className="ff-grid-backdrop flex-1 p-4 sm:p-6 lg:p-8">
           <div className="mx-auto max-w-6xl">
-            {activeNav === 'dashboard' ? (
-              <BackendStatusDashboard onStatusChange={setApiStatus} />
-            ) : (
-              <Card className="mx-auto max-w-2xl">
-                <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <CardTitle>{selectedItem.label}</CardTitle>
-                    {selectedItem.phaseLabel && (
-                      <Badge variant="amber">Planned · {selectedItem.phaseLabel}</Badge>
-                    )}
-                  </div>
-                  <CardDescription>Not implemented in Phase 2</CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <p className="text-sm leading-relaxed text-[#cbd5e1]">
-                    {selectedItem.description}
-                  </p>
-                  <Button variant="secondary" onClick={() => setActiveNav('dashboard')}>
-                    Return to System Dashboard
-                  </Button>
-                </CardContent>
-              </Card>
+            {sessionExpired && (
+              <div
+                role="alert"
+                className="mb-4 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/10 px-4 py-3 text-sm text-[#fde68a]"
+              >
+                Your session expired. Please{' '}
+                <Link href="/login" className="font-semibold underline">
+                  sign in again
+                </Link>{' '}
+                to continue.
+              </div>
             )}
+            {loading ? <div className="text-sm text-[#94a3b8]">Loading session...</div> : children}
           </div>
         </main>
       </div>
+
+      {createOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create workspace"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+        >
+          <Card className="w-full max-w-md">
+            <CardHeader>
+              <CardTitle>Create Workspace</CardTitle>
+              <CardDescription>
+                You will be assigned as OWNER of the new tenant workspace.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={(e) => void handleCreateWorkspace(e)} className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="new-workspace-name">Workspace Name</Label>
+                  <Input
+                    id="new-workspace-name"
+                    value={newWsName}
+                    onChange={(e) => setNewWsName(e.target.value)}
+                    placeholder="e.g. Platform Ops"
+                    minLength={2}
+                    maxLength={120}
+                    required
+                    autoFocus
+                  />
+                </div>
+                {newWsError && (
+                  <p role="alert" className="text-xs text-[#fda4af]">
+                    {newWsError}
+                  </p>
+                )}
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => {
+                      setCreateOpen(false);
+                      setNewWsError(null);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={creatingWs || newWsName.trim().length < 2}>
+                    {creatingWs ? 'Creating...' : 'Create workspace'}
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+      )}
     </div>
   );
 }

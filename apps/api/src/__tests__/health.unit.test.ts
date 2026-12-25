@@ -29,6 +29,18 @@ describe('API Health Endpoints (unit)', () => {
     valkeyUrl: 'redis://127.0.0.1:6379',
     corsAllowedOrigins: ['http://localhost:3000'],
     healthCheckTimeoutMs: 1000,
+    csrfSecret: 'unit_test_csrf_secret_at_least_32_chars_long',
+    sessionCookieName: 'ff_session',
+    sessionTtlHours: 24,
+    sessionCookieSecure: false,
+    authRateLimitWindowSeconds: 60,
+    authLoginMaxAttemptsPerIp: 20,
+    authLoginMaxAttemptsPerAccount: 10,
+    authRegisterMaxAttemptsPerIp: 10,
+    argon2MemoryKib: 19456,
+    argon2TimeCost: 2,
+    argon2Parallelism: 1,
+    argon2MaxConcurrency: 4,
   };
 
   beforeAll(async () => {

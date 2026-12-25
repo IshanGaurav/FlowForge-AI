@@ -1,6 +1,9 @@
 import type { NodeId, NodeType, WorkflowRunId, WorkspaceId } from '@flowforge/contracts';
 
-export const ENGINE_PACKAGE_STATUS = 'planned-phase-3' as const;
+export const ENGINE_PACKAGE_STATUS = 'phase-3-graph-validation' as const;
+
+export * from './canonical-json';
+export * from './validate-workflow-graph';
 
 export interface ExecutionContext {
   readonly workspaceId: WorkspaceId;
@@ -19,21 +22,6 @@ export interface NodeResult {
 export interface NodeExecutor {
   readonly kind: NodeType;
   execute(ctx: ExecutionContext, config: unknown): Promise<NodeResult>;
-}
-
-export interface GraphValidationIssue {
-  readonly code: string;
-  readonly message: string;
-  readonly nodeId?: NodeId;
-}
-
-export interface GraphValidationResult {
-  readonly valid: boolean;
-  readonly issues: readonly GraphValidationIssue[];
-}
-
-export interface GraphValidator {
-  validate(definition: unknown): GraphValidationResult;
 }
 
 export interface RunTransaction {

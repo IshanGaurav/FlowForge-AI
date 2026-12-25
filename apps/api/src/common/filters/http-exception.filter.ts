@@ -42,6 +42,7 @@ export class SanitizedHttpExceptionFilter implements ExceptionFilter {
       exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
 
     let message = 'An internal server error occurred.';
+    let details: ApiErrorEnvelope['error']['details'];
     if (exception instanceof HttpException && status < 500) {
       const exceptionResponse = exception.getResponse();
       if (typeof exceptionResponse === 'string') {
@@ -51,7 +52,11 @@ export class SanitizedHttpExceptionFilter implements ExceptionFilter {
         exceptionResponse !== null &&
         'message' in exceptionResponse
       ) {
-        const rawMessage = (exceptionResponse as { message?: unknown }).message;
+        const responseRecord = exceptionResponse as {
+          message?: unknown;
+          details?: unknown;
+        };
+        const rawMessage = responseRecord.message;
         if (typeof rawMessage === 'string') {
           message = sanitizeErrorMessage(rawMessage, 'Request failed');
         } else if (Array.isArray(rawMessage)) {
@@ -59,11 +64,23 @@ export class SanitizedHttpExceptionFilter implements ExceptionFilter {
         } else {
           message = sanitizeErrorMessage(exception.message, 'Request failed');
         }
+        if (Array.isArray(responseRecord.details)) {
+          details = responseRecord.details.filter(
+            (item): item is { field?: string; issue: string } =>
+              typeof item === 'object' &&
+              item !== null &&
+              'issue' in item &&
+              typeof (item as { issue?: unknown }).issue === 'string',
+          );
+        }
       } else {
         message = sanitizeErrorMessage(exception.message, 'Request failed');
       }
     } else if (exception instanceof HttpException && status === HttpStatus.SERVICE_UNAVAILABLE) {
-      message = 'Required service dependency is unavailable.';
+      message = sanitizeErrorMessage(
+        exception.message,
+        'Required service dependency is unavailable.',
+      );
     }
 
     if (status >= 500) {
@@ -85,6 +102,7 @@ export class SanitizedHttpExceptionFilter implements ExceptionFilter {
         code: statusToErrorCode(status),
         message,
         requestId,
+        ...(details && details.length > 0 ? { details } : {}),
       },
     };
 

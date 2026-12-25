@@ -4,3 +4,8 @@ export * from './api';
 export * from './health';
 export * from './queue';
 export * from './env';
+export * from './auth';
+export * from './permissions';
+export * from './workspaces';
+export * from './workflow-graph';
+export * from './workflows';

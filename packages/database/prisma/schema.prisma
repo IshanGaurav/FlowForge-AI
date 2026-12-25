@@ -17,13 +17,16 @@ enum MembershipRole {
 }
 
 model User {
-  id           String       @id @default(uuid()) @db.Uuid
-  email        String       @unique @db.VarChar(320)
-  passwordHash String       @map("password_hash") @db.Text
-  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt    DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
-  sessions     Session[]
-  memberships  Membership[]
+  id                       String            @id @default(uuid()) @db.Uuid
+  email                    String            @unique @db.VarChar(320)
+  passwordHash             String            @map("password_hash") @db.Text
+  createdAt                DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  sessions                 Session[]
+  memberships              Membership[]
+  createdWorkflows         Workflow[]        @relation("WorkflowCreatedBy")
+  publishedWorkflowVersion WorkflowVersion[] @relation("WorkflowVersionPublishedBy")
+  auditEvents              AuditEvent[]      @relation("AuditEventActor")
 
   @@map("users")
 }
@@ -43,12 +46,15 @@ model Session {
 }
 
 model Workspace {
-  id          String       @id @default(uuid()) @db.Uuid
-  name        String       @db.VarChar(120)
-  slug        String       @unique @db.VarChar(63)
-  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
-  memberships Membership[]
+  id               String            @id @default(uuid()) @db.Uuid
+  name             String            @db.VarChar(120)
+  slug             String            @unique @db.VarChar(63)
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  memberships      Membership[]
+  workflows        Workflow[]
+  workflowVersions WorkflowVersion[]
+  auditEvents      AuditEvent[]
 
   @@map("workspaces")
 }
@@ -66,4 +72,65 @@ model Membership {
   @@unique([workspaceId, userId], map: "uq_memberships_workspace_user")
   @@index([userId, workspaceId], map: "idx_memberships_user_workspace")
   @@map("memberships")
+}
+
+model Workflow {
+  id              String            @id @default(uuid()) @db.Uuid
+  workspaceId     String            @map("workspace_id") @db.Uuid
+  name            String            @db.VarChar(120)
+  description     String?           @db.Text
+  draftDefinition Json              @map("draft_definition") @db.JsonB
+  draftRevision   Int               @default(1) @map("draft_revision")
+  activeVersionId String?           @map("active_version_id") @db.Uuid
+  archivedAt      DateTime?         @map("archived_at") @db.Timestamptz(6)
+  createdByUserId String?           @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace       Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy       User?             @relation("WorkflowCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  versions        WorkflowVersion[] @relation("WorkflowVersions")
+  activeVersion   WorkflowVersion?  @relation("WorkflowActiveVersion", fields: [workspaceId, id, activeVersionId], references: [workspaceId, workflowId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([workspaceId, id], map: "uq_workflows_workspace_id")
+  @@index([workspaceId, updatedAt(sort: Desc)], map: "idx_workflows_workspace_updated")
+  @@index([workspaceId, archivedAt], map: "idx_workflows_workspace_archived")
+  @@map("workflows")
+}
+
+model WorkflowVersion {
+  id                String     @id @default(uuid()) @db.Uuid
+  workspaceId       String     @map("workspace_id") @db.Uuid
+  workflowId        String     @map("workflow_id") @db.Uuid
+  version           Int
+  definition        Json       @db.JsonB
+  digest            String     @db.VarChar(64)
+  publishedByUserId String?    @map("published_by_user_id") @db.Uuid
+  publishedAt       DateTime   @default(now()) @map("published_at") @db.Timestamptz(6)
+  workspace         Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workflow          Workflow   @relation("WorkflowVersions", fields: [workspaceId, workflowId], references: [workspaceId, id], onDelete: Cascade)
+  publishedBy       User?      @relation("WorkflowVersionPublishedBy", fields: [publishedByUserId], references: [id], onDelete: SetNull)
+  activeForWorkflow Workflow[] @relation("WorkflowActiveVersion")
+
+  @@unique([workspaceId, id], map: "uq_workflow_versions_workspace_id")
+  @@unique([workspaceId, workflowId, id], map: "uq_workflow_versions_ws_wf_id")
+  @@unique([workflowId, version], map: "uq_workflow_versions_workflow_version")
+  @@index([workspaceId, workflowId, version(sort: Desc)], map: "idx_workflow_versions_ws_wf_ver")
+  @@map("workflow_versions")
+}
+
+model AuditEvent {
+  id           String    @id @default(uuid()) @db.Uuid
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  actorUserId  String?   @map("actor_user_id") @db.Uuid
+  action       String    @db.VarChar(80)
+  resourceType String    @map("resource_type") @db.VarChar(64)
+  resourceId   String    @map("resource_id") @db.Uuid
+  metadata     Json      @default("{}") @db.JsonB
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actor        User?     @relation("AuditEventActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt(sort: Desc)], map: "idx_audit_events_workspace_created")
+  @@index([workspaceId, resourceType, resourceId], map: "idx_audit_events_resource")
+  @@map("audit_events")
 }

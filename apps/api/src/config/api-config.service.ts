@@ -42,4 +42,52 @@ export class ApiConfigService {
   get healthCheckTimeoutMs(): number {
     return this.config.healthCheckTimeoutMs;
   }
+
+  get csrfSecret(): string {
+    return this.config.csrfSecret;
+  }
+
+  get sessionCookieName(): string {
+    return this.config.sessionCookieName;
+  }
+
+  get sessionTtlMs(): number {
+    return this.config.sessionTtlHours * 60 * 60 * 1000;
+  }
+
+  get sessionCookieSecure(): boolean {
+    return this.config.sessionCookieSecure;
+  }
+
+  get authRateLimitWindowSeconds(): number {
+    return this.config.authRateLimitWindowSeconds;
+  }
+
+  get authLoginMaxAttemptsPerIp(): number {
+    return this.config.authLoginMaxAttemptsPerIp;
+  }
+
+  get authLoginMaxAttemptsPerAccount(): number {
+    return this.config.authLoginMaxAttemptsPerAccount;
+  }
+
+  get authRegisterMaxAttemptsPerIp(): number {
+    return this.config.authRegisterMaxAttemptsPerIp;
+  }
+
+  get argon2MemoryKib(): number {
+    return this.config.argon2MemoryKib;
+  }
+
+  get argon2TimeCost(): number {
+    return this.config.argon2TimeCost;
+  }
+
+  get argon2Parallelism(): number {
+    return this.config.argon2Parallelism;
+  }
+
+  get argon2MaxConcurrency(): number {
+    return this.config.argon2MaxConcurrency;
+  }
 }

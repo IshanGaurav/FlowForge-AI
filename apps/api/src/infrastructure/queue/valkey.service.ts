@@ -23,6 +23,17 @@ export class ValkeyService implements OnModuleDestroy {
     });
   }
 
+  getClient(): Redis {
+    return this.client;
+  }
+
+  async ensureConnected(): Promise<Redis> {
+    if (this.client.status === 'wait' || this.client.status === 'end') {
+      await this.client.connect();
+    }
+    return this.client;
+  }
+
   async checkHealth(): Promise<DependencyHealth> {
     const startedAt = Date.now();
     let timer: NodeJS.Timeout | undefined;

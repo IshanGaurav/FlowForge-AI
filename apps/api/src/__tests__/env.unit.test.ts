@@ -11,6 +11,8 @@ describe('loadApiEnv', () => {
     VALKEY_URL: 'redis://127.0.0.1:6379',
     CORS_ALLOWED_ORIGINS: 'http://localhost:3000, http://127.0.0.1:3000',
     HEALTH_CHECK_TIMEOUT_MS: '2000',
+    CSRF_SECRET: 'test_csrf_secret_at_least_32_characters_long',
+    SESSION_COOKIE_SECURE: 'false',
   };
 
   it('parses valid API environment configuration', () => {

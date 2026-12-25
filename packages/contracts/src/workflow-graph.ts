@@ -1,0 +1,330 @@
+import { z } from 'zod';
+import { NodeTypeSchema } from './enums';
+import { NodeIdSchema } from './identifiers';
+import type { NodeType } from './enums';
+
+export const WORKFLOW_SCHEMA_VERSION = 1 as const;
+export const WORKFLOW_MAX_NODES = 100;
+export const WORKFLOW_MAX_EDGES = 200;
+export const WORKFLOW_MAX_DEFINITION_BYTES = 262_144; // 256 KiB
+
+export const TRIGGER_NODE_TYPES: readonly NodeType[] = [
+  'manualTrigger',
+  'webhookTrigger',
+  'scheduleTrigger',
+];
+
+export const TRIGGER_NODE_TYPE_SET: ReadonlySet<NodeType> = new Set(TRIGGER_NODE_TYPES);
+
+/**
+ * Node registry metadata aligned with Phase 1 Section 5.
+ * Note: Phase 3 validates graph structure and node configuration schemas only.
+ * Runtime execution belongs to Phase 4+.
+ */
+export interface NodeRegistryEntry {
+  readonly type: NodeType;
+  readonly label: string;
+  readonly category: 'trigger' | 'logic' | 'connector' | 'ai' | 'approval' | 'output';
+  readonly allowedOutputPorts: readonly string[];
+  readonly minInboundEdges: number;
+  readonly maxInboundEdges: number | null;
+  readonly executableInCurrentPhase: false;
+  readonly configSchema: z.ZodType;
+}
+
+const EmptyConfigSchema = z.object({}).strict();
+
+const SafeFieldPathSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9_.$[\]-]+$/, 'Must be a safe data path without code expressions');
+
+const SafeCronSchema = z
+  .string()
+  .trim()
+  .min(9)
+  .max(100)
+  .regex(/^[0-9*/,\- ]+$/, 'Cron expression must contain only standard 5-field ASCII characters');
+
+const BaseNodeConfigCommon = {
+  timeoutMs: z.number().int().min(100).max(300_000).optional(),
+  maxRetries: z.number().int().min(0).max(5).optional(),
+};
+
+export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> = {
+  manualTrigger: {
+    type: 'manualTrigger',
+    label: 'Manual Trigger',
+    category: 'trigger',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 0,
+    maxInboundEdges: 0,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        description: z.string().max(240).optional(),
+      })
+      .strict(),
+  },
+  webhookTrigger: {
+    type: 'webhookTrigger',
+    label: 'Webhook Trigger',
+    category: 'trigger',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 0,
+    maxInboundEdges: 0,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        source: z.enum(['github']).default('github'),
+        credentialRef: z.string().min(1).max(128).optional(),
+      })
+      .strict(),
+  },
+  scheduleTrigger: {
+    type: 'scheduleTrigger',
+    label: 'Schedule Trigger',
+    category: 'trigger',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 0,
+    maxInboundEdges: 0,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        cron: SafeCronSchema,
+        timeZone: z.literal('UTC').default('UTC'),
+      })
+      .strict(),
+  },
+  transform: {
+    type: 'transform',
+    label: 'Transform',
+    category: 'logic',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        fields: z.record(
+          z.string().min(1).max(64),
+          z.union([z.string().max(1024), z.number(), z.boolean(), z.null()]),
+        ),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  condition: {
+    type: 'condition',
+    label: 'Condition',
+    category: 'logic',
+    allowedOutputPorts: ['true', 'false'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        field: SafeFieldPathSchema,
+        operator: z.enum(['equals', 'notEquals', 'contains', 'exists', 'gt', 'gte', 'lt', 'lte']),
+        value: z.union([z.string().max(512), z.number(), z.boolean(), z.null()]).optional(),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  join: {
+    type: 'join',
+    label: 'Join',
+    category: 'logic',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 2,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        strategy: z.enum(['waitForAllActive']).default('waitForAllActive'),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  githubRead: {
+    type: 'githubRead',
+    label: 'GitHub Read',
+    category: 'connector',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        credentialRef: z.string().min(1).max(128).optional(),
+        operation: z.enum(['getIssue', 'listIssues', 'listPullRequests', 'getChecks']),
+        owner: z.string().min(1).max(100),
+        repo: z.string().min(1).max(100),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  githubAction: {
+    type: 'githubAction',
+    label: 'GitHub Action',
+    category: 'connector',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        credentialRef: z.string().min(1).max(128).optional(),
+        operation: z.enum(['addComment', 'addLabels']),
+        owner: z.string().min(1).max(100),
+        repo: z.string().min(1).max(100),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  httpRequest: {
+    type: 'httpRequest',
+    label: 'HTTP Request',
+    category: 'connector',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
+        url: z.string().url().max(2048),
+        credentialRef: z.string().min(1).max(128).optional(),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  slackNotify: {
+    type: 'slackNotify',
+    label: 'Slack Notify',
+    category: 'connector',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        credentialRef: z.string().min(1).max(128).optional(),
+        channel: z.string().min(1).max(80),
+        messageTemplate: z.string().min(1).max(2000),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  aiAgent: {
+    type: 'aiAgent',
+    label: 'AI Agent',
+    category: 'ai',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        provider: z.enum(['gemini', 'groq', 'ollama', 'mock']).default('mock'),
+        model: z.string().min(1).max(120),
+        instructions: z.string().min(1).max(4000),
+        maxSteps: z.number().int().min(1).max(10).default(3),
+        allowedTools: z.array(z.string().min(1).max(80)).max(20).default([]),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  humanApproval: {
+    type: 'humanApproval',
+    label: 'Human Approval',
+    category: 'approval',
+    allowedOutputPorts: ['default'],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: z
+      .object({
+        summary: z.string().min(1).max(500),
+        expiryMinutes: z.number().int().min(5).max(10080).default(1440),
+        ...BaseNodeConfigCommon,
+      })
+      .strict(),
+  },
+  output: {
+    type: 'output',
+    label: 'Output',
+    category: 'output',
+    allowedOutputPorts: [],
+    minInboundEdges: 1,
+    maxInboundEdges: null,
+    executableInCurrentPhase: false,
+    configSchema: EmptyConfigSchema.extend({
+      label: z.string().max(120).optional(),
+    }),
+  },
+};
+
+export const WorkflowNodeSchema = z.object({
+  id: NodeIdSchema,
+  type: NodeTypeSchema,
+  label: z.string().min(1).max(120).optional(),
+  config: z.record(z.string(), z.unknown()).default({}),
+});
+
+export const WorkflowEdgeSchema = z.object({
+  from: NodeIdSchema,
+  to: NodeIdSchema,
+  port: z.string().min(1).max(32).default('default'),
+});
+
+export const WorkflowDefinitionSchema = z.object({
+  schemaVersion: z.literal(WORKFLOW_SCHEMA_VERSION),
+  nodes: z.array(WorkflowNodeSchema).max(WORKFLOW_MAX_NODES),
+  edges: z.array(WorkflowEdgeSchema).max(WORKFLOW_MAX_EDGES),
+});
+
+export const GraphValidationErrorSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  category: z.enum(['structure', 'config', 'limit']),
+  nodeId: z.string().optional(),
+  edge: z
+    .object({
+      from: z.string(),
+      to: z.string(),
+      port: z.string(),
+    })
+    .optional(),
+});
+
+export const GraphValidationSummarySchema = z.object({
+  valid: z.boolean(),
+  structureValid: z.boolean(),
+  configValid: z.boolean(),
+  executableInCurrentPhase: z.literal(false),
+  nodeCount: z.number().int().nonnegative(),
+  edgeCount: z.number().int().nonnegative(),
+  topologicalOrder: z.array(z.string()),
+  errors: z.array(GraphValidationErrorSchema),
+});
+
+export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
+export type WorkflowEdge = z.infer<typeof WorkflowEdgeSchema>;
+export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
+export type GraphValidationError = z.infer<typeof GraphValidationErrorSchema>;
+export type GraphValidationSummary = z.infer<typeof GraphValidationSummarySchema>;
+
+export const DEFAULT_STARTER_WORKFLOW_DEFINITION: WorkflowDefinition = {
+  schemaVersion: 1,
+  nodes: [
+    { id: 'start', type: 'manualTrigger', config: { description: 'Manual starter trigger' } },
+    { id: 'format', type: 'transform', config: { fields: { status: 'draft' } } },
+    { id: 'end', type: 'output', config: {} },
+  ],
+  edges: [
+    { from: 'start', to: 'format', port: 'default' },
+    { from: 'format', to: 'end', port: 'default' },
+  ],
+};

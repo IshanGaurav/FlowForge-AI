@@ -4,6 +4,8 @@ import type { LogLevel } from '@flowforge/telemetry';
 
 const LogLevelSchema = z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
 
+const BooleanStringSchema = z.enum(['true', 'false']).transform((value) => value === 'true');
+
 function isValidUrlWithProtocols(value: string, protocols: readonly string[]): boolean {
   try {
     const parsed = new URL(value);
@@ -13,41 +15,69 @@ function isValidUrlWithProtocols(value: string, protocols: readonly string[]): b
   }
 }
 
-export const ApiEnvSchema = z.object({
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  LOG_LEVEL: LogLevelSchema.default('info'),
-  API_HOST: z.string().min(1).default('127.0.0.1'),
-  API_PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  DATABASE_URL: z
-    .string()
-    .min(1)
-    .refine(
-      (value) => isValidUrlWithProtocols(value, ['postgresql:', 'postgres:']),
-      'Must be a valid PostgreSQL connection URL',
-    ),
-  VALKEY_URL: z
-    .string()
-    .min(1)
-    .refine(
-      (value) => isValidUrlWithProtocols(value, ['redis:', 'rediss:']),
-      'Must be a valid Valkey/Redis connection URL',
-    ),
-  CORS_ALLOWED_ORIGINS: z
-    .string()
-    .min(1)
-    .transform((raw) =>
-      raw
-        .split(',')
-        .map((origin) => origin.trim())
-        .filter((origin) => origin.length > 0),
-    )
-    .refine((origins) => origins.length > 0, 'Must specify at least one allowed CORS origin')
-    .refine(
-      (origins) => origins.every((origin) => isValidUrlWithProtocols(origin, ['http:', 'https:'])),
-      'Each CORS origin must be a valid http:// or https:// origin',
-    ),
-  HEALTH_CHECK_TIMEOUT_MS: z.coerce.number().int().min(100).max(15000).default(2000),
-});
+export const ApiEnvSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    LOG_LEVEL: LogLevelSchema.default('info'),
+    API_HOST: z.string().min(1).default('127.0.0.1'),
+    API_PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    DATABASE_URL: z
+      .string()
+      .min(1)
+      .refine(
+        (value) => isValidUrlWithProtocols(value, ['postgresql:', 'postgres:']),
+        'Must be a valid PostgreSQL connection URL',
+      ),
+    VALKEY_URL: z
+      .string()
+      .min(1)
+      .refine(
+        (value) => isValidUrlWithProtocols(value, ['redis:', 'rediss:']),
+        'Must be a valid Valkey/Redis connection URL',
+      ),
+    CORS_ALLOWED_ORIGINS: z
+      .string()
+      .min(1)
+      .transform((raw) =>
+        raw
+          .split(',')
+          .map((origin) => origin.trim())
+          .filter((origin) => origin.length > 0),
+      )
+      .refine((origins) => origins.length > 0, 'Must specify at least one allowed CORS origin')
+      .refine(
+        (origins) =>
+          origins.every((origin) => isValidUrlWithProtocols(origin, ['http:', 'https:'])),
+        'Each CORS origin must be a valid http:// or https:// origin',
+      ),
+    HEALTH_CHECK_TIMEOUT_MS: z.coerce.number().int().min(100).max(15000).default(2000),
+    CSRF_SECRET: z.string().min(32, 'Must be at least 32 characters long'),
+    SESSION_COOKIE_NAME: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid cookie name')
+      .default('ff_session'),
+    SESSION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
+    SESSION_COOKIE_SECURE: BooleanStringSchema.default(true),
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(5).max(3600).default(60),
+    AUTH_LOGIN_MAX_ATTEMPTS_PER_IP: z.coerce.number().int().min(1).max(1000).default(20),
+    AUTH_LOGIN_MAX_ATTEMPTS_PER_ACCOUNT: z.coerce.number().int().min(1).max(1000).default(10),
+    AUTH_REGISTER_MAX_ATTEMPTS_PER_IP: z.coerce.number().int().min(1).max(1000).default(10),
+    ARGON2_MEMORY_KIB: z.coerce.number().int().min(19456).max(131072).default(19456),
+    ARGON2_TIME_COST: z.coerce.number().int().min(2).max(10).default(2),
+    ARGON2_PARALLELISM: z.coerce.number().int().min(1).max(4).default(1),
+    ARGON2_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(4),
+  })
+  .superRefine((data, ctx) => {
+    if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SESSION_COOKIE_SECURE'],
+        message: 'SESSION_COOKIE_SECURE must be true in production',
+      });
+    }
+  });
 
 export interface ApiConfig {
   readonly nodeEnv: 'development' | 'test' | 'production';
@@ -58,6 +88,18 @@ export interface ApiConfig {
   readonly valkeyUrl: string;
   readonly corsAllowedOrigins: readonly string[];
   readonly healthCheckTimeoutMs: number;
+  readonly csrfSecret: string;
+  readonly sessionCookieName: string;
+  readonly sessionTtlHours: number;
+  readonly sessionCookieSecure: boolean;
+  readonly authRateLimitWindowSeconds: number;
+  readonly authLoginMaxAttemptsPerIp: number;
+  readonly authLoginMaxAttemptsPerAccount: number;
+  readonly authRegisterMaxAttemptsPerIp: number;
+  readonly argon2MemoryKib: number;
+  readonly argon2TimeCost: number;
+  readonly argon2Parallelism: number;
+  readonly argon2MaxConcurrency: number;
 }
 
 export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.env): ApiConfig {
@@ -71,5 +113,17 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     valkeyUrl: parsed.VALKEY_URL,
     corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
     healthCheckTimeoutMs: parsed.HEALTH_CHECK_TIMEOUT_MS,
+    csrfSecret: parsed.CSRF_SECRET,
+    sessionCookieName: parsed.SESSION_COOKIE_NAME,
+    sessionTtlHours: parsed.SESSION_TTL_HOURS,
+    sessionCookieSecure: parsed.SESSION_COOKIE_SECURE,
+    authRateLimitWindowSeconds: parsed.AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    authLoginMaxAttemptsPerIp: parsed.AUTH_LOGIN_MAX_ATTEMPTS_PER_IP,
+    authLoginMaxAttemptsPerAccount: parsed.AUTH_LOGIN_MAX_ATTEMPTS_PER_ACCOUNT,
+    authRegisterMaxAttemptsPerIp: parsed.AUTH_REGISTER_MAX_ATTEMPTS_PER_IP,
+    argon2MemoryKib: parsed.ARGON2_MEMORY_KIB,
+    argon2TimeCost: parsed.ARGON2_TIME_COST,
+    argon2Parallelism: parsed.ARGON2_PARALLELISM,
+    argon2MaxConcurrency: parsed.ARGON2_MAX_CONCURRENCY,
   };
 }

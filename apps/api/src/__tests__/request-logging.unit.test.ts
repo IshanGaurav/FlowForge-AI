@@ -56,6 +56,18 @@ describe('HTTP request logging & middleware routing (unit)', () => {
     valkeyUrl: 'redis://127.0.0.1:6379',
     corsAllowedOrigins: ['http://localhost:3000'],
     healthCheckTimeoutMs: 1000,
+    csrfSecret: 'unit_test_csrf_secret_at_least_32_chars_long',
+    sessionCookieName: 'ff_session',
+    sessionTtlHours: 24,
+    sessionCookieSecure: false,
+    authRateLimitWindowSeconds: 60,
+    authLoginMaxAttemptsPerIp: 20,
+    authLoginMaxAttemptsPerAccount: 10,
+    authRegisterMaxAttemptsPerIp: 10,
+    argon2MemoryKib: 19456,
+    argon2TimeCost: 2,
+    argon2Parallelism: 1,
+    argon2MaxConcurrency: 4,
   };
 
   beforeAll(async () => {
@@ -89,7 +101,8 @@ describe('HTTP request logging & middleware routing (unit)', () => {
     const response = await request(app.getHttpServer())
       .get('/api/v1/health/live?token=secret_tok_123&password=pw_456&apiKey=key_789')
       .set('Authorization', 'Bearer super_secret_jwt')
-      .set('Cookie', 'session=secret_cookie_val')
+      .set('Cookie', 'ff_session=secret_cookie_val')
+      .set('X-CSRF-Token', 'secret_csrf_token_999')
       .set('x-request-id', 'req-log-sanitize-01')
       .expect(200);
 
@@ -111,6 +124,7 @@ describe('HTTP request logging & middleware routing (unit)', () => {
     expect(serialized).not.toContain('key_789');
     expect(serialized).not.toContain('super_secret_jwt');
     expect(serialized).not.toContain('secret_cookie_val');
+    expect(serialized).not.toContain('secret_csrf_token_999');
   });
 
   it('applies correlation ID middleware on unknown /api/v1 routes and strips query secrets from errors', async () => {

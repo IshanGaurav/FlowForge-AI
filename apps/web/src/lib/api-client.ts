@@ -1,8 +1,27 @@
 import {
+  ApiErrorEnvelopeSchema,
   LivenessResponseSchema,
   ReadinessResponseSchema,
+  type AddMemberRequest,
+  type ApiErrorDetail,
+  type AuthMeResponse,
+  type CreateWorkflowRequest,
+  type CreateWorkspaceRequest,
+  type GraphValidationSummary,
   type LivenessResponse,
+  type LoginRequest,
+  type PaginationMeta,
+  type PublishWorkflowResponse,
   type ReadinessResponse,
+  type RegisterRequest,
+  type UpdateMemberRoleRequest,
+  type UpdateWorkflowRequest,
+  type UpdateWorkspaceRequest,
+  type WorkflowDetail,
+  type WorkflowSummary,
+  type WorkflowVersionSummary,
+  type WorkspaceDetail,
+  type WorkspaceMember,
 } from '@flowforge/contracts';
 
 const DEFAULT_API_BASE_URL = 'http://localhost:4000';
@@ -11,6 +30,31 @@ export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
   const base = configured && configured.length > 0 ? configured : DEFAULT_API_BASE_URL;
   return base.replace(/\/+$/, '');
+}
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly requestId: string | null;
+  readonly details: readonly ApiErrorDetail[];
+  readonly retryAfterSeconds: number | null;
+
+  constructor(options: {
+    status: number;
+    code: string;
+    message: string;
+    requestId: string | null;
+    details?: readonly ApiErrorDetail[];
+    retryAfterSeconds?: number | null;
+  }) {
+    super(options.message);
+    this.name = 'ApiClientError';
+    this.status = options.status;
+    this.code = options.code;
+    this.requestId = options.requestId;
+    this.details = options.details ?? [];
+    this.retryAfterSeconds = options.retryAfterSeconds ?? null;
+  }
 }
 
 export interface ApiProbeResult<T> {
@@ -30,18 +74,22 @@ export interface BackendHealthSnapshot {
 
 async function fetchJsonWithTimeout(
   url: string,
-  timeoutMs = 5000,
+  init: RequestInit = {},
+  timeoutMs = 8000,
 ): Promise<{ response: Response; body: unknown }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-      },
+      ...init,
+      credentials: 'include',
       cache: 'no-store',
       signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(init.headers ?? {}),
+      },
     });
     const body: unknown = await response.json().catch(() => null);
     return { response, body };
@@ -50,11 +98,69 @@ async function fetchJsonWithTimeout(
   }
 }
 
+async function requestSameOrigin<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    body?: unknown;
+    csrfToken?: string | null;
+  } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options.csrfToken && options.method && options.method !== 'GET') {
+    headers['X-CSRF-Token'] = options.csrfToken;
+  }
+
+  let response: Response;
+  let body: unknown;
+  try {
+    const result = await fetchJsonWithTimeout(path, {
+      method: options.method ?? 'GET',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      headers,
+    });
+    response = result.response;
+    body = result.body;
+  } catch (error) {
+    throw new ApiClientError({
+      status: 0,
+      code: 'NETWORK_ERROR',
+      message:
+        error instanceof Error && error.name === 'AbortError'
+          ? 'Request timed out waiting for the FlowForge AI API.'
+          : 'Unable to reach the FlowForge AI API. Ensure the backend server is running.',
+      requestId: null,
+    });
+  }
+
+  if (!response.ok) {
+    const parsedError = ApiErrorEnvelopeSchema.safeParse(body);
+    const retryAfterRaw = response.headers.get('retry-after');
+    const retryAfter = retryAfterRaw ? Number(retryAfterRaw) : null;
+
+    throw new ApiClientError({
+      status: response.status,
+      code: parsedError.success ? parsedError.data.error.code : 'REQUEST_FAILED',
+      message: parsedError.success
+        ? parsedError.data.error.message
+        : `Request failed with HTTP ${response.status}.`,
+      requestId: parsedError.success
+        ? parsedError.data.error.requestId
+        : response.headers.get('x-request-id'),
+      details: parsedError.success ? parsedError.data.error.details : undefined,
+      retryAfterSeconds: Number.isFinite(retryAfter) ? retryAfter : null,
+    });
+  }
+
+  return body as T;
+}
+
 export async function fetchBackendHealthSnapshot(): Promise<BackendHealthSnapshot> {
+  // Use same-origin proxy path so browser requests stay consistent with session origin.
   const apiBaseUrl = getApiBaseUrl();
 
   const livePromise: Promise<ApiProbeResult<LivenessResponse>> = fetchJsonWithTimeout(
-    `${apiBaseUrl}/api/v1/health/live`,
+    '/api/v1/health/live',
   )
     .then(({ response, body }) => {
       const requestId = response.headers.get('x-request-id');
@@ -88,7 +194,7 @@ export async function fetchBackendHealthSnapshot(): Promise<BackendHealthSnapsho
     }));
 
   const readyPromise: Promise<ApiProbeResult<ReadinessResponse>> = fetchJsonWithTimeout(
-    `${apiBaseUrl}/api/v1/health/ready`,
+    '/api/v1/health/ready',
   )
     .then(({ response, body }) => {
       const requestId = response.headers.get('x-request-id');
@@ -133,3 +239,143 @@ export async function fetchBackendHealthSnapshot(): Promise<BackendHealthSnapsho
     ready,
   };
 }
+
+// --- Auth ---
+export const apiAuth = {
+  register: (payload: RegisterRequest) =>
+    requestSameOrigin<AuthMeResponse>('/api/v1/auth/register', {
+      method: 'POST',
+      body: payload,
+    }),
+  login: (payload: LoginRequest) =>
+    requestSameOrigin<AuthMeResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: payload,
+    }),
+  logout: (csrfToken: string) =>
+    requestSameOrigin<{ ok: true }>('/api/v1/auth/logout', {
+      method: 'POST',
+      csrfToken,
+    }),
+  me: () => requestSameOrigin<AuthMeResponse>('/api/v1/auth/me'),
+};
+
+// --- Workspaces & Members ---
+export const apiWorkspaces = {
+  list: () => requestSameOrigin<{ workspaces: WorkspaceDetail[] }>('/api/v1/workspaces'),
+  create: (payload: CreateWorkspaceRequest, csrfToken: string) =>
+    requestSameOrigin<WorkspaceDetail>('/api/v1/workspaces', {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+    }),
+  get: (workspaceId: string) =>
+    requestSameOrigin<WorkspaceDetail>(`/api/v1/workspaces/${workspaceId}`),
+  update: (workspaceId: string, payload: UpdateWorkspaceRequest, csrfToken: string) =>
+    requestSameOrigin<WorkspaceDetail>(`/api/v1/workspaces/${workspaceId}`, {
+      method: 'PATCH',
+      body: payload,
+      csrfToken,
+    }),
+  listMembers: (workspaceId: string) =>
+    requestSameOrigin<{ members: WorkspaceMember[] }>(`/api/v1/workspaces/${workspaceId}/members`),
+  addMember: (workspaceId: string, payload: AddMemberRequest, csrfToken: string) =>
+    requestSameOrigin<WorkspaceMember>(`/api/v1/workspaces/${workspaceId}/members`, {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+    }),
+  updateMemberRole: (
+    workspaceId: string,
+    userId: string,
+    payload: UpdateMemberRoleRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<WorkspaceMember>(`/api/v1/workspaces/${workspaceId}/members/${userId}`, {
+      method: 'PATCH',
+      body: payload,
+      csrfToken,
+    }),
+  removeMember: (workspaceId: string, userId: string, csrfToken: string) =>
+    requestSameOrigin<{ ok: true }>(`/api/v1/workspaces/${workspaceId}/members/${userId}`, {
+      method: 'DELETE',
+      csrfToken,
+    }),
+};
+
+// --- Workflows ---
+export const apiWorkflows = {
+  list: (
+    workspaceId: string,
+    params: { cursor?: string; limit?: number; search?: string; includeArchived?: boolean } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.search) qs.set('search', params.search);
+    if (params.includeArchived) qs.set('includeArchived', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestSameOrigin<{ workflows: WorkflowSummary[]; pagination: PaginationMeta }>(
+      `/api/v1/workspaces/${workspaceId}/workflows${suffix}`,
+    );
+  },
+  create: (workspaceId: string, payload: CreateWorkflowRequest, csrfToken: string) =>
+    requestSameOrigin<WorkflowDetail>(`/api/v1/workspaces/${workspaceId}/workflows`, {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+    }),
+  get: (workspaceId: string, workflowId: string) =>
+    requestSameOrigin<WorkflowDetail>(`/api/v1/workspaces/${workspaceId}/workflows/${workflowId}`),
+  update: (
+    workspaceId: string,
+    workflowId: string,
+    payload: UpdateWorkflowRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<WorkflowDetail>(`/api/v1/workspaces/${workspaceId}/workflows/${workflowId}`, {
+      method: 'PATCH',
+      body: payload,
+      csrfToken,
+    }),
+  archive: (workspaceId: string, workflowId: string, csrfToken: string) =>
+    requestSameOrigin<WorkflowDetail>(`/api/v1/workspaces/${workspaceId}/workflows/${workflowId}`, {
+      method: 'DELETE',
+      csrfToken,
+    }),
+  duplicate: (workspaceId: string, workflowId: string, csrfToken: string) =>
+    requestSameOrigin<WorkflowDetail>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/duplicate`,
+      {
+        method: 'POST',
+        csrfToken,
+      },
+    ),
+  validate: (workspaceId: string, workflowId: string, csrfToken: string, definition?: unknown) =>
+    requestSameOrigin<GraphValidationSummary>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/validate`,
+      {
+        method: 'POST',
+        body: definition !== undefined ? { definition } : {},
+        csrfToken,
+      },
+    ),
+  publish: (
+    workspaceId: string,
+    workflowId: string,
+    expectedDraftRevision: number,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<PublishWorkflowResponse>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/publish`,
+      {
+        method: 'POST',
+        body: { expectedDraftRevision },
+        csrfToken,
+      },
+    ),
+  listVersions: (workspaceId: string, workflowId: string) =>
+    requestSameOrigin<{ versions: WorkflowVersionSummary[] }>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/versions`,
+    ),
+};

@@ -1,0 +1,167 @@
+'use client';
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  hasWorkspacePermission,
+  type AuthMeResponse,
+  type AuthUser,
+  type AuthWorkspaceSummary,
+  type WorkspacePermission,
+} from '@flowforge/contracts';
+import { apiAuth, ApiClientError } from '@/lib/api-client';
+
+interface AuthContextValue {
+  readonly loading: boolean;
+  readonly user: AuthUser | null;
+  readonly workspaces: readonly AuthWorkspaceSummary[];
+  readonly activeWorkspace: AuthWorkspaceSummary | null;
+  readonly csrfToken: string | null;
+  readonly sessionExpired: boolean;
+  readonly setActiveWorkspaceId: (workspaceId: string) => void;
+  readonly applySession: (session: AuthMeResponse) => void;
+  readonly refreshSession: () => Promise<AuthMeResponse | null>;
+  readonly logout: () => Promise<void>;
+  readonly handleSessionExpired: () => void;
+  readonly can: (permission: WorkspacePermission) => boolean;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [workspaces, setWorkspaces] = useState<readonly AuthWorkspaceSummary[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string | null>(null);
+  // CSRF token is kept strictly in React memory (never localStorage or sessionStorage).
+  const [csrfToken, setCsrfToken] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  const applySession = useCallback((session: AuthMeResponse) => {
+    setUser(session.user);
+    setWorkspaces(session.workspaces);
+    setCsrfToken(session.csrfToken);
+    setSessionExpired(false);
+    setActiveWorkspaceIdState((prev) => {
+      if (prev && session.workspaces.some((w) => w.id === prev)) {
+        return prev;
+      }
+      return session.workspaces[0]?.id ?? null;
+    });
+  }, []);
+
+  const clearSession = useCallback((expired = false) => {
+    setUser(null);
+    setWorkspaces([]);
+    setCsrfToken(null);
+    setActiveWorkspaceIdState(null);
+    setSessionExpired(expired);
+  }, []);
+
+  const refreshSession = useCallback(async (): Promise<AuthMeResponse | null> => {
+    try {
+      const session = await apiAuth.me();
+      applySession(session);
+      return session;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 401) {
+        clearSession(false);
+        return null;
+      }
+      clearSession(false);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [applySession, clearSession]);
+
+  useEffect(() => {
+    void refreshSession();
+  }, [refreshSession]);
+
+  const logout = useCallback(async () => {
+    try {
+      if (csrfToken) {
+        await apiAuth.logout(csrfToken);
+      }
+    } finally {
+      clearSession(false);
+    }
+  }, [clearSession, csrfToken]);
+
+  const handleSessionExpired = useCallback(() => {
+    clearSession(true);
+  }, [clearSession]);
+
+  const setActiveWorkspaceId = useCallback(
+    (workspaceId: string) => {
+      if (workspaces.some((w) => w.id === workspaceId)) {
+        setActiveWorkspaceIdState(workspaceId);
+      }
+    },
+    [workspaces],
+  );
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null,
+    [workspaces, activeWorkspaceId],
+  );
+
+  const can = useCallback(
+    (permission: WorkspacePermission) => {
+      if (!activeWorkspace) {
+        return false;
+      }
+      return hasWorkspacePermission(activeWorkspace.role, permission);
+    },
+    [activeWorkspace],
+  );
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      loading,
+      user,
+      workspaces,
+      activeWorkspace,
+      csrfToken,
+      sessionExpired,
+      setActiveWorkspaceId,
+      applySession,
+      refreshSession,
+      logout,
+      handleSessionExpired,
+      can,
+    }),
+    [
+      loading,
+      user,
+      workspaces,
+      activeWorkspace,
+      csrfToken,
+      sessionExpired,
+      setActiveWorkspaceId,
+      applySession,
+      refreshSession,
+      logout,
+      handleSessionExpired,
+      can,
+    ],
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
+    throw new Error('useAuth must be used inside <AuthProvider>');
+  }
+  return ctx;
+}

@@ -1,5 +1,13 @@
 export { PrismaClient, Prisma, MembershipRole } from './generated/prisma/client';
-export type { User, Session, Workspace, Membership } from './generated/prisma/client';
+export type {
+  User,
+  Session,
+  Workspace,
+  Membership,
+  Workflow,
+  WorkflowVersion,
+  AuditEvent,
+} from './generated/prisma/client';
 export {
   createPrismaClient,
   getPrismaClient,

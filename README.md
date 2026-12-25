@@ -2,8 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 2 — Foundation Only** (monorepo, infrastructure, database schema, queue smoke test, API/web shells, testing, and CI).
-> Authentication, workflow authoring, DAG execution, connectors, AI agents, MCP integration, and approvals are **planned for subsequent phases** and are not yet implemented.
+> **Current Phase:** **Phase 3 — Auth, Multi-Tenancy, RBAC, Workflow Management & DAG Validation.**
+> Workflow execution engine, transactional outbox dispatch, React Flow visual canvas, connectors, AI agents, MCP integration, and approvals are **planned for Phase 4+** and are not yet implemented.
+> External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
 
