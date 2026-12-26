@@ -25,8 +25,33 @@ describe('validateWorkflowGraph (Kahn O(V+E))', () => {
     expect(result.valid).toBe(true);
     expect(result.structureValid).toBe(true);
     expect(result.configValid).toBe(true);
-    expect(result.executableInCurrentPhase).toBe(false);
+    expect(result.executableInCurrentPhase).toBe(true);
+    expect(result.unsupportedExecutionNodeTypes).toEqual([]);
     expect(result.topologicalOrder).toEqual(['start', 't1', 'end']);
+  });
+
+  it('distinguishes structural validity from execution capability for future connector/AI nodes', () => {
+    const result = validateWorkflowGraph({
+      schemaVersion: 1,
+      nodes: [
+        { id: 'start', type: 'manualTrigger', config: {} },
+        {
+          id: 'gh',
+          type: 'githubRead',
+          config: { operation: 'listIssues', owner: 'octocat', repo: 'hello-world' },
+        },
+        { id: 'end', type: 'output', config: {} },
+      ],
+      edges: [
+        { from: 'start', to: 'gh', port: 'default' },
+        { from: 'gh', to: 'end', port: 'default' },
+      ],
+    });
+    expect(result.valid).toBe(true);
+    expect(result.structureValid).toBe(true);
+    expect(result.configValid).toBe(true);
+    expect(result.executableInCurrentPhase).toBe(false);
+    expect(result.unsupportedExecutionNodeTypes).toEqual(['githubRead']);
   });
 
   it('accepts valid conditional fork and join graphs', () => {

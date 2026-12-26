@@ -14,6 +14,7 @@
   "dependencies": {
     "@flowforge/contracts": "workspace:*",
     "@flowforge/database": "workspace:*",
+    "@flowforge/engine": "workspace:*",
     "@flowforge/telemetry": "workspace:*",
     "bullmq": "6.9.2",
     "dotenv": "18.0.10",

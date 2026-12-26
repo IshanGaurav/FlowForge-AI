@@ -31,6 +31,13 @@ export const SchedulerEnvSchema = z.object({
       'Must be a valid Valkey/Redis connection URL',
     ),
   SCHEDULER_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
+  SCHEDULER_OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60000).default(250),
+  SCHEDULER_RECOVERY_INTERVAL_MS: z.coerce.number().int().min(200).max(60000).default(2000),
+  SCHEDULER_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(500).max(120000).default(5000),
+  SCHEDULER_OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(25),
+  SCHEDULER_CLAIM_TTL_MS: z.coerce.number().int().min(1000).max(120000).default(15000),
+  SCHEDULER_RECONCILE_GRACE_MS: z.coerce.number().int().min(1000).max(300000).default(15000),
+  WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
 });
 
 export interface SchedulerConfig {
@@ -39,6 +46,13 @@ export interface SchedulerConfig {
   readonly databaseUrl: string;
   readonly valkeyUrl: string;
   readonly heartbeatIntervalMs: number;
+  readonly outboxPollIntervalMs: number;
+  readonly recoveryIntervalMs: number;
+  readonly reconcileIntervalMs: number;
+  readonly outboxBatchSize: number;
+  readonly claimTtlMs: number;
+  readonly reconcileGraceMs: number;
+  readonly workerMaxAttempts: number;
 }
 
 export function loadSchedulerEnv(
@@ -51,5 +65,12 @@ export function loadSchedulerEnv(
     databaseUrl: parsed.DATABASE_URL,
     valkeyUrl: parsed.VALKEY_URL,
     heartbeatIntervalMs: parsed.SCHEDULER_HEARTBEAT_INTERVAL_MS,
+    outboxPollIntervalMs: parsed.SCHEDULER_OUTBOX_POLL_INTERVAL_MS,
+    recoveryIntervalMs: parsed.SCHEDULER_RECOVERY_INTERVAL_MS,
+    reconcileIntervalMs: parsed.SCHEDULER_RECONCILE_INTERVAL_MS,
+    outboxBatchSize: parsed.SCHEDULER_OUTBOX_BATCH_SIZE,
+    claimTtlMs: parsed.SCHEDULER_CLAIM_TTL_MS,
+    reconcileGraceMs: parsed.SCHEDULER_RECONCILE_GRACE_MS,
+    workerMaxAttempts: parsed.WORKER_MAX_ATTEMPTS,
   };
 }

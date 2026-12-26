@@ -107,8 +107,19 @@ jobs:
       NEXT_PUBLIC_API_BASE_URL: http://localhost:4000
       API_INTERNAL_BASE_URL: http://127.0.0.1:4000
       WORKER_CONCURRENCY: 2
+      WORKER_MAX_CONCURRENCY_PER_WORKSPACE: 2
+      WORKER_LEASE_DURATION_MS: 15000
+      WORKER_HEARTBEAT_INTERVAL_MS: 5000
+      WORKER_DEFAULT_NODE_TIMEOUT_MS: 15000
+      WORKER_MAX_ATTEMPTS: 3
       SMOKE_TEST_TIMEOUT_MS: 10000
       SCHEDULER_HEARTBEAT_INTERVAL_MS: 30000
+      SCHEDULER_OUTBOX_POLL_INTERVAL_MS: 250
+      SCHEDULER_RECOVERY_INTERVAL_MS: 2000
+      SCHEDULER_RECONCILE_INTERVAL_MS: 5000
+      SCHEDULER_OUTBOX_BATCH_SIZE: 25
+      SCHEDULER_CLAIM_TTL_MS: 15000
+      SCHEDULER_RECONCILE_GRACE_MS: 15000
 
     steps:
       - name: Checkout repository
@@ -142,3 +153,6 @@ jobs:
 
       - name: Run BullMQ/Valkey smoke test
         run: pnpm run queue:smoke
+
+      - name: Run worker crash recovery experiment
+        run: pnpm run test:crash-experiment

@@ -27,6 +27,7 @@ model User {
   createdWorkflows         Workflow[]        @relation("WorkflowCreatedBy")
   publishedWorkflowVersion WorkflowVersion[] @relation("WorkflowVersionPublishedBy")
   auditEvents              AuditEvent[]      @relation("AuditEventActor")
+  initiatedWorkflowRuns    WorkflowRun[]     @relation("WorkflowRunInitiatedBy")
 
   @@map("users")
 }
@@ -55,6 +56,12 @@ model Workspace {
   workflows        Workflow[]
   workflowVersions WorkflowVersion[]
   auditEvents      AuditEvent[]
+  workflowRuns     WorkflowRun[]
+  nodeRuns         NodeRun[]
+  edgeRuns         EdgeRun[]
+  nodeAttempts     NodeAttempt[]
+  outboxItems      Outbox[]
+  executionEvents  ExecutionEvent[]
 
   @@map("workspaces")
 }
@@ -90,6 +97,7 @@ model Workflow {
   createdBy       User?             @relation("WorkflowCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   versions        WorkflowVersion[] @relation("WorkflowVersions")
   activeVersion   WorkflowVersion?  @relation("WorkflowActiveVersion", fields: [workspaceId, id, activeVersionId], references: [workspaceId, workflowId, id], onDelete: NoAction, onUpdate: NoAction)
+  runs            WorkflowRun[]     @relation("WorkflowRuns")
 
   @@unique([workspaceId, id], map: "uq_workflows_workspace_id")
   @@index([workspaceId, updatedAt(sort: Desc)], map: "idx_workflows_workspace_updated")
@@ -108,8 +116,9 @@ model WorkflowVersion {
   publishedAt       DateTime   @default(now()) @map("published_at") @db.Timestamptz(6)
   workspace         Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   workflow          Workflow   @relation("WorkflowVersions", fields: [workspaceId, workflowId], references: [workspaceId, id], onDelete: Cascade)
-  publishedBy       User?      @relation("WorkflowVersionPublishedBy", fields: [publishedByUserId], references: [id], onDelete: SetNull)
-  activeForWorkflow Workflow[] @relation("WorkflowActiveVersion")
+  publishedBy       User?         @relation("WorkflowVersionPublishedBy", fields: [publishedByUserId], references: [id], onDelete: SetNull)
+  activeForWorkflow Workflow[]    @relation("WorkflowActiveVersion")
+  runs              WorkflowRun[] @relation("WorkflowVersionRuns")
 
   @@unique([workspaceId, id], map: "uq_workflow_versions_workspace_id")
   @@unique([workspaceId, workflowId, id], map: "uq_workflow_versions_ws_wf_id")
@@ -133,4 +142,233 @@ model AuditEvent {
   @@index([workspaceId, createdAt(sort: Desc)], map: "idx_audit_events_workspace_created")
   @@index([workspaceId, resourceType, resourceId], map: "idx_audit_events_resource")
   @@map("audit_events")
+}
+
+// ============================================================
+// Phase 4 — Durable Workflow Execution Engine Entities
+// ============================================================
+
+enum WorkflowRunStatus {
+  QUEUED
+  RUNNING
+  WAITING_APPROVAL
+  CANCEL_REQUESTED
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  NEEDS_REVIEW
+}
+
+enum NodeRunStatus {
+  PENDING
+  READY
+  RUNNING
+  RETRY_WAIT
+  WAITING_APPROVAL
+  SUCCEEDED
+  FAILED
+  SKIPPED
+  CANCELLED
+  NEEDS_REVIEW
+}
+
+enum EdgeRunState {
+  UNRESOLVED
+  ACTIVE
+  INACTIVE
+}
+
+enum NodeAttemptStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  TIMED_OUT
+  LEASE_LOST
+  CANCELLED
+}
+
+enum OutboxStatus {
+  PENDING
+  CLAIMED
+  DISPATCHED
+  FAILED
+}
+
+enum TriggerKind {
+  MANUAL
+  WEBHOOK
+  SCHEDULE
+}
+
+enum ExecutionErrorClass {
+  TRANSIENT
+  PERMANENT
+  DEPENDENCY_UNAVAILABLE
+  TIMEOUT
+  LEASE_LOST
+  CANCELLED
+  UNKNOWN_UNSAFE
+}
+
+model WorkflowRun {
+  id                 String            @id @default(uuid()) @db.Uuid
+  workspaceId        String            @map("workspace_id") @db.Uuid
+  workflowId         String            @map("workflow_id") @db.Uuid
+  workflowVersionId  String            @map("workflow_version_id") @db.Uuid
+  initiatedByUserId  String?           @map("initiated_by_user_id") @db.Uuid
+  triggerType        TriggerKind       @default(MANUAL) @map("trigger_type")
+  input              Json              @default("{}") @db.JsonB
+  status             WorkflowRunStatus @default(QUEUED)
+  idempotencyKey     String?           @map("idempotency_key") @db.VarChar(128)
+  requestFingerprint String?           @map("request_fingerprint") @db.VarChar(64)
+  parentRunId        String?           @map("parent_run_id") @db.Uuid
+  stopReason         String?           @map("stop_reason") @db.VarChar(64)
+  errorCode          String?           @map("error_code") @db.VarChar(64)
+  errorMessage       String?           @map("error_message") @db.VarChar(512)
+  cancelRequestedAt  DateTime?         @map("cancel_requested_at") @db.Timestamptz(6)
+  startedAt          DateTime?         @map("started_at") @db.Timestamptz(6)
+  completedAt        DateTime?         @map("completed_at") @db.Timestamptz(6)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace       Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workflow        Workflow         @relation("WorkflowRuns", fields: [workspaceId, workflowId], references: [workspaceId, id], onDelete: Restrict, map: "fk_workflow_runs_ws_wf")
+  workflowVersion WorkflowVersion  @relation("WorkflowVersionRuns", fields: [workspaceId, workflowId, workflowVersionId], references: [workspaceId, workflowId, id], onDelete: Restrict, map: "fk_workflow_runs_ws_wf_version")
+  initiatedBy     User?            @relation("WorkflowRunInitiatedBy", fields: [initiatedByUserId], references: [id], onDelete: SetNull)
+  parentRun       WorkflowRun?     @relation("WorkflowRunReruns", fields: [workspaceId, parentRunId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction, map: "fk_workflow_runs_parent")
+  childRuns       WorkflowRun[]    @relation("WorkflowRunReruns")
+  nodeRuns        NodeRun[]
+  edgeRuns        EdgeRun[]
+  events          ExecutionEvent[]
+
+  @@unique([workspaceId, id], map: "uq_workflow_runs_workspace_id")
+  @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "idx_workflow_runs_ws_created_id")
+  @@index([workspaceId, workflowId, createdAt(sort: Desc)], map: "idx_workflow_runs_ws_wf_created")
+  @@index([workspaceId, status], map: "idx_workflow_runs_ws_status")
+  @@map("workflow_runs")
+}
+
+model NodeRun {
+  id                 String               @id @default(uuid()) @db.Uuid
+  workspaceId        String               @map("workspace_id") @db.Uuid
+  runId              String               @map("run_id") @db.Uuid
+  nodeId             String               @map("node_id") @db.VarChar(64)
+  nodeType           String               @map("node_type") @db.VarChar(64)
+  status             NodeRunStatus        @default(PENDING)
+  dispatchGeneration Int                  @default(1) @map("dispatch_generation")
+  attemptCount       Int                  @default(0) @map("attempt_count")
+  fenceToken         BigInt               @default(0) @map("fence_token")
+  leaseOwner         String?              @map("lease_owner") @db.VarChar(128)
+  leaseUntil         DateTime?            @map("lease_until") @db.Timestamptz(6)
+  nextAttemptAt      DateTime?            @map("next_attempt_at") @db.Timestamptz(6)
+  output             Json?                @db.JsonB
+  errorClass         ExecutionErrorClass? @map("error_class")
+  errorCode          String?              @map("error_code") @db.VarChar(64)
+  errorMessage       String?              @map("error_message") @db.VarChar(512)
+  startedAt          DateTime?            @map("started_at") @db.Timestamptz(6)
+  completedAt        DateTime?            @map("completed_at") @db.Timestamptz(6)
+  createdAt          DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run         WorkflowRun   @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_node_runs_ws_run")
+  attempts    NodeAttempt[]
+  outboxItems Outbox[]
+
+  @@unique([runId, nodeId], map: "uq_node_runs_run_node")
+  @@unique([workspaceId, id], map: "uq_node_runs_workspace_id")
+  @@unique([workspaceId, runId, id], map: "uq_node_runs_ws_run_id")
+  @@index([status, leaseUntil], map: "idx_node_runs_status_lease_until")
+  @@index([status, nextAttemptAt], map: "idx_node_runs_status_next_attempt")
+  @@index([workspaceId, status], map: "idx_node_runs_ws_status")
+  @@index([runId, status], map: "idx_node_runs_run_status")
+  @@map("node_runs")
+}
+
+model EdgeRun {
+  id          String       @id @default(uuid()) @db.Uuid
+  workspaceId String       @map("workspace_id") @db.Uuid
+  runId       String       @map("run_id") @db.Uuid
+  fromNodeId  String       @map("from_node_id") @db.VarChar(64)
+  toNodeId    String       @map("to_node_id") @db.VarChar(64)
+  port        String       @default("default") @db.VarChar(32)
+  state       EdgeRunState @default(UNRESOLVED)
+  resolvedAt  DateTime?    @map("resolved_at") @db.Timestamptz(6)
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run       WorkflowRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_edge_runs_ws_run")
+
+  @@unique([runId, fromNodeId, toNodeId, port], map: "uq_edge_runs_run_edge")
+  @@index([runId, toNodeId], map: "idx_edge_runs_run_to")
+  @@index([runId, fromNodeId], map: "idx_edge_runs_run_from")
+  @@map("edge_runs")
+}
+
+model NodeAttempt {
+  id                 String               @id @default(uuid()) @db.Uuid
+  workspaceId        String               @map("workspace_id") @db.Uuid
+  runId              String               @map("run_id") @db.Uuid
+  nodeRunId          String               @map("node_run_id") @db.Uuid
+  attemptNo          Int                  @map("attempt_no")
+  dispatchGeneration Int                  @map("dispatch_generation")
+  fenceToken         BigInt               @map("fence_token")
+  workerId           String               @map("worker_id") @db.VarChar(128)
+  status             NodeAttemptStatus    @default(RUNNING)
+  errorClass         ExecutionErrorClass? @map("error_class")
+  errorCode          String?              @map("error_code") @db.VarChar(64)
+  errorMessage       String?              @map("error_message") @db.VarChar(512)
+  startedAt          DateTime             @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt        DateTime?            @map("completed_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  nodeRun   NodeRun   @relation(fields: [workspaceId, runId, nodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_node_attempts_ws_run_node")
+
+  @@unique([nodeRunId, attemptNo], map: "uq_node_attempts_node_attempt_no")
+  @@unique([nodeRunId, fenceToken], map: "uq_node_attempts_node_fence_token")
+  @@index([runId, startedAt], map: "idx_node_attempts_run_started")
+  @@map("node_attempts")
+}
+
+model Outbox {
+  id                 String       @id @default(uuid()) @db.Uuid
+  workspaceId        String       @map("workspace_id") @db.Uuid
+  runId              String       @map("run_id") @db.Uuid
+  nodeRunId          String       @map("node_run_id") @db.Uuid
+  kind               String       @default("DISPATCH_NODE") @db.VarChar(32)
+  dispatchGeneration Int          @map("dispatch_generation")
+  status             OutboxStatus @default(PENDING)
+  availableAt        DateTime     @default(now()) @map("available_at") @db.Timestamptz(6)
+  claimOwner         String?      @map("claim_owner") @db.VarChar(128)
+  claimUntil         DateTime?    @map("claim_until") @db.Timestamptz(6)
+  attempts           Int          @default(0)
+  lastError          String?      @map("last_error") @db.VarChar(512)
+  dispatchedAt       DateTime?    @map("dispatched_at") @db.Timestamptz(6)
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  nodeRun   NodeRun   @relation(fields: [workspaceId, runId, nodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_outbox_ws_run_node")
+
+  @@unique([kind, nodeRunId, dispatchGeneration], map: "uq_outbox_kind_node_gen")
+  @@index([status, availableAt], map: "idx_outbox_status_available")
+  @@index([status, claimUntil], map: "idx_outbox_status_claim_until")
+  @@index([nodeRunId, dispatchGeneration], map: "idx_outbox_node_gen")
+  @@map("outbox")
+}
+
+model ExecutionEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  runId       String   @map("run_id") @db.Uuid
+  seq         Int
+  type        String   @db.VarChar(64)
+  payload     Json     @default("{}") @db.JsonB
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run       WorkflowRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_execution_events_ws_run")
+
+  @@unique([runId, seq], map: "uq_execution_events_run_seq")
+  @@index([workspaceId, runId, seq], map: "idx_execution_events_ws_run_seq")
+  @@map("execution_events")
 }

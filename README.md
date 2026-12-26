@@ -2,8 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 3 — Auth, Multi-Tenancy, RBAC, Workflow Management & DAG Validation.**
-> Workflow execution engine, transactional outbox dispatch, React Flow visual canvas, connectors, AI agents, MCP integration, and approvals are **planned for Phase 4+** and are not yet implemented.
+> **Current Phase:** **Phase 4 — Custom Durable Workflow Execution Engine.**
+> Implemented: PostgreSQL-authoritative durable execution engine (`workflow_runs`, `node_runs`, `edge_runs`, `node_attempts`, `outbox`, `execution_events`), runtime DAG dependency resolver, 5 deterministic core node executors (`manualTrigger`, `transform`, `condition`, `join`, `output`), transactional outbox dispatcher, distributed BullMQ 6 workers with leases & monotonic fencing tokens, centralized retry policy, cooperative cancellation, rerun, execution API, and minimal execution UI.
+> React Flow visual canvas, SSE live streaming, external connectors (GitHub/Slack/HTTP), AI agents, MCP integration, and human approvals are **planned for Phase 5+**.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
@@ -25,7 +26,7 @@ FlowForge-AI/
 │   ├── contracts/      # Shared browser- & server-safe Zod schemas & env validation
 │   ├── database/       # Server-only Prisma 7 + PostgreSQL 17 schema, migrations, seed
 │   ├── telemetry/      # Server-only Pino logger with redaction & error sanitization
-│   ├── engine/         # Conceptual DAG engine interfaces (planned Phase 3+)
+│   ├── engine/         # Pure DAG validator, state machines, retry policy, runtime resolver & executors
 │   ├── agent/          # Conceptual AI agent/MCP interfaces (planned later phase)
 │   ├── connectors/     # Conceptual connector/effect interfaces (planned later phase)
 │   └── test-utils/     # FakeClock, isolated IDs, env overrides, .env loader
@@ -83,30 +84,31 @@ Visit:
 
 ## Root Commands
 
-| Command                  | Purpose                                                                  |
-| ------------------------ | ------------------------------------------------------------------------ |
-| `pnpm dev`               | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
-| `pnpm build`             | Build all packages then all applications                                 |
-| `pnpm build:packages`    | Build workspace packages only                                            |
-| `pnpm build:apps`        | Build workspace applications only                                        |
-| `pnpm lint`              | Run ESLint across the monorepo (includes web/server import boundaries)   |
-| `pnpm typecheck`         | Run `tsc --noEmit` across all workspaces                                 |
-| `pnpm format`            | Format repository files with Prettier                                    |
-| `pnpm format:check`      | Verify Prettier formatting                                               |
-| `pnpm test`              | Run unit tests (no Docker required)                                      |
-| `pnpm test:integration`  | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
-| `pnpm check`             | Run `format:check`, `lint`, `typecheck`, and `test`                      |
-| `pnpm infra:up`          | Start local PostgreSQL and Valkey via Docker Compose                     |
-| `pnpm infra:down`        | Stop local Docker Compose services                                       |
-| `pnpm infra:status`      | Show container status                                                    |
-| `pnpm infra:logs`        | Inspect recent container logs                                            |
-| `pnpm infra:health`      | Show container table with health state                                   |
-| `pnpm db:generate`       | Generate Prisma Client                                                   |
-| `pnpm db:migrate`        | Create/apply Prisma migrations in development                            |
-| `pnpm db:migrate:deploy` | Apply committed migrations (CI / fresh environments)                     |
-| `pnpm db:migrate:status` | Verify Prisma migration status against the configured database           |
-| `pnpm db:seed`           | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
-| `pnpm queue:smoke`       | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
+| Command                      | Purpose                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------ |
+| `pnpm dev`                   | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
+| `pnpm build`                 | Build all packages then all applications                                 |
+| `pnpm build:packages`        | Build workspace packages only                                            |
+| `pnpm build:apps`            | Build workspace applications only                                        |
+| `pnpm lint`                  | Run ESLint across the monorepo (includes web/server import boundaries)   |
+| `pnpm typecheck`             | Run `tsc --noEmit` across all workspaces                                 |
+| `pnpm format`                | Format repository files with Prettier                                    |
+| `pnpm format:check`          | Verify Prettier formatting                                               |
+| `pnpm test`                  | Run unit tests (no Docker required)                                      |
+| `pnpm test:integration`      | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
+| `pnpm test:crash-experiment` | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
+| `pnpm check`                 | Run `format:check`, `lint`, `typecheck`, and `test`                      |
+| `pnpm infra:up`              | Start local PostgreSQL and Valkey via Docker Compose                     |
+| `pnpm infra:down`            | Stop local Docker Compose services                                       |
+| `pnpm infra:status`          | Show container status                                                    |
+| `pnpm infra:logs`            | Inspect recent container logs                                            |
+| `pnpm infra:health`          | Show container table with health state                                   |
+| `pnpm db:generate`           | Generate Prisma Client                                                   |
+| `pnpm db:migrate`            | Create/apply Prisma migrations in development                            |
+| `pnpm db:migrate:deploy`     | Apply committed migrations (CI / fresh environments)                     |
+| `pnpm db:migrate:status`     | Verify Prisma migration status against the configured database           |
+| `pnpm db:seed`               | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
+| `pnpm queue:smoke`           | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
 
 ## Documentation
 
@@ -115,11 +117,13 @@ Visit:
 - [Development Setup Guide](docs/development-setup.md)
 - [Infrastructure Guide](infra/README.md)
 - [Phase 2 Verification Report](docs/phase-2-verification.md)
+- [Phase 3 Verification Report](docs/phase-3-verification.md)
+- [Phase 4 Verification Report](docs/phase-4-verification.md)
 - [Architectural Decision Records](docs/decisions/)
 
-## Known Limitations (Phase 2)
+## Known Limitations (Phase 4)
 
-- Authentication, authorization, RBAC guards, and real Argon2id password hashing are **not** implemented yet (planned for Phase 3). The dev seed uses an explicit non-auth placeholder string.
-- DAG validation, workflow execution engine, transactional outbox dispatcher, and visual React Flow editor are **not** implemented yet.
-- AI agent runtime, LLM adapters, MCP tool integration, and human approvals are **not** implemented yet.
-- GitHub Actions CI is configured locally in `.github/workflows/ci.yml` but has **not** been pushed or executed remotely yet.
+- External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
+- Only deterministic core nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`) are executable in Phase 4. External connector, webhook/schedule trigger, AI agent, and human approval nodes are explicitly rejected at run creation with HTTP `422`.
+- Fencing tokens protect durable PostgreSQL state transitions against stale workers; universal **exactly-once external side effects** are **not** claimed. External write connectors require an effect ledger in future phases.
+- React Flow visual canvas, SSE live streaming (polling is used in Phase 4 UI), AI agent runtime, MCP integration, and human approvals are **not** implemented yet.

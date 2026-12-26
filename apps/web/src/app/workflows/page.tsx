@@ -138,8 +138,8 @@ export default function WorkflowsPage() {
             <CardHeader>
               <CardTitle>Create Draft Workflow</CardTitle>
               <CardDescription>
-                Provisions a starter draft definition ready for DAG validation and immutable version
-                publishing. Runtime execution belongs to Phase 4+.
+                Provisions a starter draft definition ready for DAG validation, immutable version
+                publishing, and Phase 4 deterministic workflow execution.
               </CardDescription>
             </CardHeader>
             <CardContent>

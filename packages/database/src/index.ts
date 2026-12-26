@@ -1,4 +1,15 @@
-export { PrismaClient, Prisma, MembershipRole } from './generated/prisma/client';
+export {
+  PrismaClient,
+  Prisma,
+  MembershipRole,
+  WorkflowRunStatus,
+  NodeRunStatus,
+  EdgeRunState,
+  NodeAttemptStatus,
+  OutboxStatus,
+  TriggerKind,
+  ExecutionErrorClass,
+} from './generated/prisma/client';
 export type {
   User,
   Session,
@@ -7,6 +18,12 @@ export type {
   Workflow,
   WorkflowVersion,
   AuditEvent,
+  WorkflowRun,
+  NodeRun,
+  EdgeRun,
+  NodeAttempt,
+  Outbox,
+  ExecutionEvent,
 } from './generated/prisma/client';
 export {
   createPrismaClient,
@@ -14,6 +31,15 @@ export {
   disconnectPrismaClient,
   checkDatabaseHealth,
 } from './client';
+export {
+  MAX_EVENT_PAYLOAD_BYTES,
+  lockWorkspaceClaimSlot,
+  lockWorkflowRunForUpdate,
+  getDbNow,
+  appendExecutionEvents,
+  sanitizeErrorMessage,
+  type ExecutionEventDraft,
+} from './execution-helpers';
 export { loadDatabaseEnv } from './env';
 export {
   UNUSABLE_PASSWORD_HASH_SENTINEL,

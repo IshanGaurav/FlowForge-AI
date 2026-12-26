@@ -18,7 +18,8 @@ describe('SchedulerRuntime (unit)', () => {
     const runningStatus = runtime.getStatus();
     expect(runningStatus.state).toBe('running');
     expect(runningStatus.startedAt).not.toBeNull();
-    expect(runningStatus.plannedCapabilities).toContain('transactional-outbox-dispatch');
+    expect(runningStatus.capabilitiesImplemented).toContain('transactional-outbox-dispatch');
+    expect(runningStatus.plannedCapabilities).toContain('scheduled-workflow-triggers');
 
     await runtime.stop();
     expect(runtime.getStatus().state).toBe('stopped');

@@ -99,8 +99,7 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
     setCreatingWs(true);
     try {
       const created = await apiWorkspaces.create({ name: newWsName.trim() }, csrfToken);
-      await refreshSession();
-      setActiveWorkspaceId(created.id);
+      await refreshSession(created.id);
       setNewWsName('');
       setCreateOpen(false);
     } catch (err) {
@@ -118,6 +117,7 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
   const navItems = [
     { href: '/', label: 'Dashboard', icon: LayoutDashboard, enabled: true },
     { href: '/workflows', label: 'Workflows', icon: GitBranch, enabled: true },
+    { href: '/executions', label: 'Executions', icon: PlayCircle, enabled: true },
     {
       href: '/members',
       label: 'Members & RBAC',
@@ -128,7 +128,6 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
   ];
 
   const plannedItems = [
-    { label: 'Executions', icon: PlayCircle, phase: 'Phase 4' },
     { label: 'Approvals', icon: CheckSquare, phase: 'Phase 8' },
     { label: 'Credentials', icon: KeyRound, phase: 'Phase 6' },
     { label: 'Observability', icon: Activity, phase: 'Phase 8' },
@@ -324,7 +323,7 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
             <div className="min-w-0">
               <h1 className="truncate text-sm font-semibold text-[#eef2f7]">{title}</h1>
               <p className="font-mono-tech hidden text-[11px] text-[#94a3b8] sm:block">
-                FlowForge AI · Phase 3 · {activeWorkspace ? activeWorkspace.slug : 'Local Stack'}
+                FlowForge AI · Phase 4 · {activeWorkspace ? activeWorkspace.slug : 'Local Stack'}
               </p>
             </div>
           </div>
@@ -332,7 +331,7 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
           <div className="flex items-center gap-2.5">
             {statusBadge}
             <Badge variant="amber" className="hidden sm:inline-flex">
-              Phase 3
+              Phase 4
             </Badge>
             <a
               href={docsUrl}

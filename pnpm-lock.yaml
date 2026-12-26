@@ -310,9 +310,15 @@ importers:
       '@flowforge/database':
         specifier: workspace:*
         version: link:../../packages/database
+      '@flowforge/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@flowforge/telemetry':
         specifier: workspace:*
         version: link:../../packages/telemetry
+      bullmq:
+        specifier: 6.9.2
+        version: 6.9.2(ioredis@5.11.1(supports-color@11.0.0))(pg@8.23.1)
       dotenv:
         specifier: 18.0.10
         version: 18.0.10
@@ -378,6 +384,9 @@ importers:
       '@flowforge/database':
         specifier: workspace:*
         version: link:../../packages/database
+      '@flowforge/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@flowforge/telemetry':
         specifier: workspace:*
         version: link:../../packages/telemetry

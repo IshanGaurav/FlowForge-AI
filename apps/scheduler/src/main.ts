@@ -1,12 +1,19 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { Queue } from 'bullmq';
 import dotenv from 'dotenv';
 import Redis from 'ioredis';
-import type { DependencyHealth } from '@flowforge/contracts';
+import {
+  WORKFLOW_EXECUTION_QUEUE_NAME,
+  type DependencyHealth,
+  type WorkflowNodeJobPayload,
+} from '@flowforge/contracts';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
 import { createLogger, sanitizeErrorMessage } from '@flowforge/telemetry';
 import { loadSchedulerEnv } from './config/env';
 import { SchedulerRuntime } from './scheduler-runtime';
+import { OutboxDispatcher } from './services/outbox-dispatcher.service';
+import { RecoveryReconciler } from './services/recovery-reconciler.service';
 
 function loadRootEnv(): void {
   const candidates = [
@@ -40,6 +47,35 @@ export function createLiveSchedulerRuntime(
     // Reported through sanitized health probe.
   });
 
+  const queueConnection = new Redis(config.valkeyUrl, {
+    maxRetriesPerRequest: null,
+    enableReadyCheck: true,
+  });
+  queueConnection.on('error', () => {
+    // Logged safely by dispatcher/reconciler operations.
+  });
+
+  const queue = new Queue<WorkflowNodeJobPayload>(WORKFLOW_EXECUTION_QUEUE_NAME, {
+    connection: queueConnection,
+  });
+
+  const dispatcher = new OutboxDispatcher({
+    prisma,
+    queue,
+    logger,
+    batchSize: config.outboxBatchSize,
+    claimTtlMs: config.claimTtlMs,
+    queueName: WORKFLOW_EXECUTION_QUEUE_NAME,
+  });
+
+  const reconciler = new RecoveryReconciler({
+    prisma,
+    queue,
+    logger,
+    reconcileGraceMs: config.reconcileGraceMs,
+    defaultMaxAttempts: config.workerMaxAttempts,
+  });
+
   const checkValkey = async (): Promise<DependencyHealth> => {
     const startedAt = Date.now();
     try {
@@ -62,10 +98,26 @@ export function createLiveSchedulerRuntime(
 
   return new SchedulerRuntime({
     heartbeatIntervalMs: config.heartbeatIntervalMs,
+    outboxPollIntervalMs: config.outboxPollIntervalMs,
+    recoveryIntervalMs: config.recoveryIntervalMs,
+    reconcileIntervalMs: config.reconcileIntervalMs,
     logger,
     checkDatabase: () => checkDatabaseHealth(prisma, 2000),
     checkValkey,
+    dispatchOutboxTick: async () => {
+      await dispatcher.dispatchBatch(config.outboxBatchSize);
+    },
+    recoveryTick: async () => {
+      await reconciler.reapExpiredOutboxClaims(config.outboxBatchSize);
+      await reconciler.reapExpiredWorkerLeases(config.outboxBatchSize);
+      await reconciler.promoteDueRetries(config.outboxBatchSize);
+    },
+    reconcileTick: async () => {
+      await reconciler.reconcileStaleReadyNodes(config.outboxBatchSize);
+    },
     closeConnections: async () => {
+      await queue.close();
+      queueConnection.disconnect();
       valkey.disconnect();
       await prisma.$disconnect();
     },

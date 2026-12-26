@@ -7,6 +7,7 @@ import type { ApiConfig } from './config/env';
 import { HealthModule } from './health/health.module';
 import { DatabaseModule } from './infrastructure/database/database.module';
 import { QueueModule } from './infrastructure/queue/queue.module';
+import { RunsModule } from './runs/runs.module';
 import { WorkflowsModule } from './workflows/workflows.module';
 import { WorkspacesModule } from './workspaces/workspaces.module';
 
@@ -24,6 +25,7 @@ export class AppModule implements NestModule {
         HealthModule,
         WorkspacesModule,
         WorkflowsModule,
+        RunsModule,
       ],
     };
   }

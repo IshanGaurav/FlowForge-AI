@@ -1,13 +1,13 @@
-# FlowForge AI — Architecture (Phase 3 Baseline)
+# FlowForge AI — Architecture (Phase 4 Baseline)
 
-This document aligns the implemented Phase 3 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
+This document aligns the implemented Phase 4 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
 
 ## 1. System Topology
 
 FlowForge AI runs as a modular monolith NestJS API (`apps/api`, port `4000`), dedicated `apps/worker` and `apps/scheduler` processes, and a Next.js App Router frontend (`apps/web`, port `3000`) proxying `/api/v1/*` same-origin to the API.
 
-- **PostgreSQL 17** is the canonical durable source of truth (users, sessions, workspaces, memberships, workflows, immutable versions, audit events).
-- **Valkey 8 + BullMQ 6** provide asynchronous queue transport and atomic authentication rate limiting (fail-closed `503` if unavailable).
+- **PostgreSQL 17** is the canonical durable source of truth (users, sessions, workspaces, memberships, workflows, immutable versions, audit events, workflow runs, node runs, edge runs, node attempts, transactional outbox, and execution events).
+- **Valkey 8 + BullMQ 6** provide asynchronous queue transport (`flowforge-workflow-nodes` separate from `flowforge-infra-smoke`) and atomic authentication rate limiting (fail-closed `503` if unavailable).
 
 ## 2. Authentication & Session Lifecycle
 
@@ -52,7 +52,7 @@ sequenceDiagram
 
 Default deny: `WorkspacePermissionGuard` rejects any missing permission metadata, non-membership, or unpermitted role with HTTP `403`. Member role changes and removals acquire `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE` so concurrent mutations can never leave zero `OWNER`s.
 
-## 4. Updated Entity-Relationship Diagram (Phase 3)
+## 4. Updated Entity-Relationship Diagram (Phase 4)
 
 ```mermaid
 erDiagram
@@ -64,17 +64,25 @@ erDiagram
   WORKFLOW ||--o| WORKFLOW_VERSION : activeVersion
   WORKSPACE ||--o{ AUDIT_EVENT : records
   USER ||--o{ AUDIT_EVENT : acts
+  WORKFLOW ||--o{ WORKFLOW_RUN : executes
+  WORKFLOW_VERSION ||--o{ WORKFLOW_RUN : snapshots
+  WORKFLOW_RUN ||--o{ WORKFLOW_RUN : parentRun
+  WORKFLOW_RUN ||--o{ NODE_RUN : contains
+  WORKFLOW_RUN ||--o{ EDGE_RUN : tracks
+  NODE_RUN ||--o{ NODE_ATTEMPT : records
+  NODE_RUN ||--o{ OUTBOX : dispatches
+  WORKFLOW_RUN ||--o{ EXECUTION_EVENT : logs
 ```
 
 Composite tenant foreign keys enforce strict ownership at the PostgreSQL layer:
 
 - `workflow_versions(workspace_id, workflow_id)` → `workflows(workspace_id, id)` (`ON DELETE CASCADE`).
-- `workflows(workspace_id, id, active_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (via unique index `uq_workflow_versions_ws_wf_id`; nullable `active_version_id` allowed under PostgreSQL `MATCH SIMPLE` semantics). This guarantees an active version belongs to **both** the same workspace **and** the exact same workflow.
+- `workflows(workspace_id, id, active_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (via unique index `uq_workflow_versions_ws_wf_id`; nullable `active_version_id` allowed under PostgreSQL `MATCH SIMPLE` semantics).
+- `workflow_runs(workspace_id, workflow_id, workflow_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (`ON DELETE RESTRICT`, implemented in Phase 4).
+- `node_runs`, `edge_runs`, `execution_events` carry composite FKs to `workflow_runs(workspace_id, id)` (`ON DELETE CASCADE`).
+- `node_attempts`, `outbox` carry composite FKs to `node_runs(workspace_id, run_id, id)` (`ON DELETE CASCADE`).
+- Partial unique index `uq_workflow_runs_ws_wf_idem` enforces scoped idempotency on `(workspace_id, workflow_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
 - A `BEFORE UPDATE` trigger (`trg_workflow_versions_immutable`) blocks edits to published versions.
-
-### Phase 4 `WorkflowRun` Referential-Integrity Requirement
-
-When `workflow_runs` is introduced in Phase 4, it MUST reference immutable published versions via the 3-column composite FK `(workspace_id, workflow_id, workflow_version_id) -> workflow_versions(workspace_id, workflow_id, id)` with **`ON DELETE RESTRICT`** so versions referenced by historical runs cannot be deleted or cross-linked across workflows or workspaces.
 
 ## 5. Workflow Publication & DAG Validation
 
@@ -103,10 +111,93 @@ sequenceDiagram
 - **Algorithm:** Kahn's topological sort with an index-pointer queue (no `Array.shift()`), plus BFS reachability from the unique trigger node.
 - **Complexity:** $O(V + E)$ time, $O(V + E)$ space.
 - **Checks:** Byte size (`<= 256 KiB`), `schemaVersion === 1`, node/edge limits (`<= 100`/`<= 200`), unique node IDs, strict per-node config schemas (no `eval`/arbitrary JS), exactly one trigger, no self-loops, no duplicate edges, allowed output ports (`condition`: `true`/`false`; `output`: none; others: `default`), `join` requires `>= 2` inbound edges, cycle detection, and unreachable-node detection.
-- **Clear boundary:** Validation returns `executableInCurrentPhase: false` in Phase 3; graph validity does not claim runtime execution exists yet.
+- **Clear boundary:** `executableInCurrentPhase` is `true` strictly when the graph is valid **and** contains only deterministic Phase 4 nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`). Otherwise `unsupportedExecutionNodeTypes` enumerates the non-executable types rejected with HTTP `422` on run creation.
 
-## 6. Security Requirements Carried Forward
+## 6. Phase 4 Durable Execution Engine
+
+### Execution & Node State Machines
+
+```mermaid
+stateDiagram-v2
+  [*] --> QUEUED
+  QUEUED --> RUNNING
+  QUEUED --> CANCEL_REQUESTED
+  QUEUED --> CANCELLED
+  QUEUED --> FAILED
+  RUNNING --> SUCCEEDED
+  RUNNING --> FAILED
+  RUNNING --> CANCEL_REQUESTED
+  RUNNING --> CANCELLED
+  RUNNING --> WAITING_APPROVAL: reserved
+  RUNNING --> NEEDS_REVIEW: reserved
+  CANCEL_REQUESTED --> CANCELLED
+  CANCEL_REQUESTED --> FAILED
+  SUCCEEDED --> [*]
+  FAILED --> [*]
+  CANCELLED --> [*]
+  NEEDS_REVIEW --> [*]
+```
+
+Terminal states (`SUCCEEDED`, `FAILED`, `CANCELLED`, `NEEDS_REVIEW`) have zero outgoing edges.
+
+**Canonical lock order (deadlock-free):**
+
+- Claim transactions acquire `pg_advisory_xact_lock(hashtextextended('ff:ws_claim:' || $workspaceId, 0))` FIRST (serializing `WORKER_MAX_CONCURRENCY_PER_WORKSPACE` checks across independent worker processes and distinct workflow runs in the same workspace), then `SELECT id FROM workflow_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE`.
+- All other state-transition transactions (commit, cancel, recovery, promotion, reconciliation) lock `workflow_runs FOR UPDATE` first and never acquire the workspace claim advisory lock.
+
+**Concurrency enforcement scope:**
+
+- `WORKER_MAX_CONCURRENCY_PER_WORKSPACE` — **cluster-wide** across independent workers and distinct runs in the same workspace (PostgreSQL advisory lock + authoritative `node_runs` state). Deferred claims move to `RETRY_WAIT` without burning attempt budget and execute when capacity frees.
+- `WORKER_CONCURRENCY` — **per worker process** (BullMQ local concurrency), **not** cluster-wide.
+
+### Transactional Outbox & Worker Claim / Lease Fencing
+
+```mermaid
+sequenceDiagram
+  participant API as NestJS RunsService
+  participant DB as PostgreSQL
+  participant S as Scheduler OutboxDispatcher
+  participant Q as BullMQ / Valkey
+  participant W as WorkerNodeProcessor
+
+  API->>DB: BEGIN + Insert workflow_runs, node_runs, edge_runs, outbox(PENDING), events
+  API->>DB: COMMIT (independent of Valkey availability)
+  S->>DB: SELECT ... FOR UPDATE SKIP LOCKED -> CLAIMED (claim_owner, claim_until)
+  S->>Q: add(jobId="node-{id}-gen-{gen}", attempts=1, IDs only)
+  S->>DB: UPDATE outbox SET status=DISPATCHED WHERE claim_owner & claim_until > NOW()
+  Q->>W: Deliver job (at-least-once)
+  W->>DB: BEGIN + lock workspace claim slot + lock workflow_runs FOR UPDATE + verify READY & generation & concurrency
+  W->>DB: Increment fence_token, attempt_count; insert node_attempts; set lease_until
+  W->>DB: COMMIT
+  Note over W: Execute node logic OUTSIDE DB tx (with periodic conditional heartbeat)
+  W->>DB: BEGIN + lock workflow_runs FOR UPDATE + verify RUNNING, owner, fence_token, generation, lease_until > NOW()
+  W->>DB: Persist output/error, resolve downstream edges/nodes, insert next outbox, events
+  W->>DB: COMMIT
+```
+
+### Runtime DAG Dependency Resolution (`@flowforge/engine`)
+
+- Trigger node starts `READY`; all others start `PENDING`; all edges start `UNRESOLVED`.
+- On node completion, outgoing edges matching `activePorts` become `ACTIVE`; others become `INACTIVE`.
+- Downstream `PENDING` nodes are evaluated once **all** inbound edges are resolved (no `UNRESOLVED` edges remain).
+- Zero `ACTIVE` inbound edges → mark `SKIPPED` and cascade `INACTIVE` downstream via BFS.
+- At least one `ACTIVE` inbound edge → mark `READY` (or `CANCELLED` if `stopReason` is active).
+- Complexity: $O(V + E)$ per resolution step.
+
+### Delivery Guarantees & Limitations
+
+- **Guaranteed:** At-least-once queue delivery converted into idempotent logical PostgreSQL state transitions via unique constraints, dispatch generations, and monotonic fencing tokens.
+- **Not claimed:** Universal exactly-once external API side effects. External write connectors (Phase 6+) require an external effect ledger and reconciliation loop.
+
+### Retry, Recovery & Cancellation
+
+- BullMQ runs with `attempts: 1`; PostgreSQL owns retry state (`RETRY_WAIT`, `next_attempt_at`).
+- `RecoveryReconciler` runs: expired outbox claim reaping, due retry promotion, expired worker lease recovery (`LEASE_LOST` attempt recorded, retried or failed on budget exhaustion), and queue-to-DB reconciliation for stale `READY` nodes past the grace period.
+- Cooperative cancellation sets `stop_reason = 'USER_CANCELLED'`, cancels `PENDING | READY | RETRY_WAIT` nodes immediately, aborts in-flight workers via heartbeat failure, and finalizes `CANCELLED` only when zero `RUNNING` nodes remain.
+- Reruns create a new run ID linked via `parent_run_id` referencing the original immutable `workflow_version_id`.
+
+## 7. Security Requirements Carried Forward
 
 - **Phase 3 Auth Seed Contract:** Login rejects any stored `passwordHash` not matching `$argon2id$` before verification. Production deployments must never run `pnpm db:seed`.
-- **Phase 4+ Scheduled Cron Validation:** User-supplied cron expressions must be validated before parsing with max length (`<= 100` chars), ASCII allowlist, 5-field UTC syntax, bounded expansion limits, minimum interval (`>= 1 minute`), and `cron-parser >= 5.10.1`.
-- **Phase 4+ Remaining Roadmap:** Durable run execution, transactional outbox dispatcher, worker node execution, React Flow visual canvas, GitHub/Slack/SSRF-safe HTTP connectors, encrypted credentials, AI agent harness, MCP adapter, human approvals, and SSE live timelines.
+- **Phase 5+ Scheduled Cron Validation:** User-supplied cron expressions must be validated before parsing with max length (`<= 100` chars), ASCII allowlist, 5-field UTC syntax, bounded expansion limits, minimum interval (`>= 1 minute`), and `cron-parser >= 5.10.1`.
+- **Phase 5+ Remaining Roadmap:** React Flow visual canvas, SSE live timelines, GitHub/Slack/SSRF-safe HTTP connectors, encrypted credentials, external effect ledger, AI agent harness, MCP adapter, and human approvals.

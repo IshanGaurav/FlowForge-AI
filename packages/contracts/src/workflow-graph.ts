@@ -18,8 +18,10 @@ export const TRIGGER_NODE_TYPE_SET: ReadonlySet<NodeType> = new Set(TRIGGER_NODE
 
 /**
  * Node registry metadata aligned with Phase 1 Section 5.
- * Note: Phase 3 validates graph structure and node configuration schemas only.
- * Runtime execution belongs to Phase 4+.
+ * Phase 4 enables runtime execution strictly for deterministic core nodes
+ * (`manualTrigger`, `transform`, `condition`, `join`, `output`).
+ * External connectors, webhook/schedule triggers, AI agents, and human approvals
+ * remain non-executable until subsequent phases.
  */
 export interface NodeRegistryEntry {
   readonly type: NodeType;
@@ -28,7 +30,7 @@ export interface NodeRegistryEntry {
   readonly allowedOutputPorts: readonly string[];
   readonly minInboundEdges: number;
   readonly maxInboundEdges: number | null;
-  readonly executableInCurrentPhase: false;
+  readonly executableInCurrentPhase: boolean;
   readonly configSchema: z.ZodType;
 }
 
@@ -60,10 +62,11 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 0,
     maxInboundEdges: 0,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
     configSchema: z
       .object({
         description: z.string().max(240).optional(),
+        ...BaseNodeConfigCommon,
       })
       .strict(),
   },
@@ -104,7 +107,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
     configSchema: z
       .object({
         fields: z.record(
@@ -122,7 +125,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['true', 'false'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
     configSchema: z
       .object({
         field: SafeFieldPathSchema,
@@ -139,7 +142,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 2,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
     configSchema: z
       .object({
         strategy: z.enum(['waitForAllActive']).default('waitForAllActive'),
@@ -259,9 +262,10 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: [],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
     configSchema: EmptyConfigSchema.extend({
       label: z.string().max(120).optional(),
+      ...BaseNodeConfigCommon,
     }),
   },
 };
@@ -303,12 +307,37 @@ export const GraphValidationSummarySchema = z.object({
   valid: z.boolean(),
   structureValid: z.boolean(),
   configValid: z.boolean(),
-  executableInCurrentPhase: z.literal(false),
+  executableInCurrentPhase: z.boolean(),
+  unsupportedExecutionNodeTypes: z.array(NodeTypeSchema).default([]),
   nodeCount: z.number().int().nonnegative(),
   edgeCount: z.number().int().nonnegative(),
   topologicalOrder: z.array(z.string()),
   errors: z.array(GraphValidationErrorSchema),
 });
+
+export const EXECUTABLE_NODE_TYPES: readonly NodeType[] = [
+  'manualTrigger',
+  'transform',
+  'condition',
+  'join',
+  'output',
+];
+
+export const EXECUTABLE_NODE_TYPE_SET: ReadonlySet<NodeType> = new Set(EXECUTABLE_NODE_TYPES);
+
+export function isNodeTypeExecutable(type: NodeType): boolean {
+  return NODE_REGISTRY_SPEC[type].executableInCurrentPhase;
+}
+
+export function findUnsupportedExecutionNodeTypes(definition: WorkflowDefinition): NodeType[] {
+  const unsupported = new Set<NodeType>();
+  for (const node of definition.nodes) {
+    if (!isNodeTypeExecutable(node.type)) {
+      unsupported.add(node.type);
+    }
+  }
+  return Array.from(unsupported).sort();
+}
 
 export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
 export type WorkflowEdge = z.infer<typeof WorkflowEdgeSchema>;

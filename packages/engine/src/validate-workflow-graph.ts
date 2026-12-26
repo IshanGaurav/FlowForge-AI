@@ -88,6 +88,7 @@ export function validateWorkflowGraph(
       structureValid: false,
       configValid: false,
       executableInCurrentPhase: false,
+      unsupportedExecutionNodeTypes: [],
       nodeCount: 0,
       edgeCount: 0,
       topologicalOrder: [],
@@ -106,6 +107,7 @@ export function validateWorkflowGraph(
       structureValid: false,
       configValid: false,
       executableInCurrentPhase: false,
+      unsupportedExecutionNodeTypes: [],
       nodeCount: 0,
       edgeCount: 0,
       topologicalOrder: [],
@@ -128,6 +130,7 @@ export function validateWorkflowGraph(
       structureValid: false,
       configValid: false,
       executableInCurrentPhase: false,
+      unsupportedExecutionNodeTypes: [],
       nodeCount: 0,
       edgeCount: 0,
       topologicalOrder: [],
@@ -379,12 +382,20 @@ export function validateWorkflowGraph(
 
   const structureValid = !errors.some((e) => e.category === 'structure' || e.category === 'limit');
   const configValid = !errors.some((e) => e.category === 'config');
+  const unsupportedExecutionNodeTypes = Array.from(
+    new Set(
+      Array.from(nodeMap.values())
+        .filter((node) => !NODE_REGISTRY_SPEC[node.type].executableInCurrentPhase)
+        .map((node) => node.type),
+    ),
+  ).sort();
 
   return {
     valid: errors.length === 0,
     structureValid,
     configValid,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: errors.length === 0 && unsupportedExecutionNodeTypes.length === 0,
+    unsupportedExecutionNodeTypes,
     nodeCount: nodeMap.size,
     edgeCount: edges.length,
     topologicalOrder: topologicalOrder.length === nodeMap.size ? topologicalOrder : [],

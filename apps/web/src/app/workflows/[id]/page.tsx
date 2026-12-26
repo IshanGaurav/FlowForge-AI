@@ -2,14 +2,23 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
-import { ArrowLeft, CheckCircle2, History, Rocket, Save, ShieldAlert, XCircle } from 'lucide-react';
+import { useParams, useRouter } from 'next/navigation';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  History,
+  Play,
+  Rocket,
+  Save,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-react';
 import type {
   GraphValidationSummary,
   WorkflowDetail,
   WorkflowVersionSummary,
 } from '@flowforge/contracts';
-import { apiWorkflows, ApiClientError } from '@/lib/api-client';
+import { apiRuns, apiWorkflows, ApiClientError } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import { AppShell } from '@/components/app-shell';
 import { Badge } from '@/components/ui/badge';
@@ -20,6 +29,7 @@ import { Label } from '@/components/ui/label';
 
 export default function WorkflowDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const workflowId = params.id;
   const { user, activeWorkspace, csrfToken, can, handleSessionExpired } = useAuth();
 
@@ -29,6 +39,8 @@ export default function WorkflowDetailPage() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [draftJson, setDraftJson] = useState('');
+  const [runInputJson, setRunInputJson] = useState('{}');
+  const [runIdempotencyKey, setRunIdempotencyKey] = useState('');
   const [validation, setValidation] = useState<GraphValidationSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -161,6 +173,47 @@ export default function WorkflowDetailPage() {
     }
   };
 
+  const handleRun = async () => {
+    if (!activeWorkspace || !workflow || !csrfToken) return;
+    let parsedInput: unknown;
+    try {
+      parsedInput = JSON.parse(runInputJson || '{}') as unknown;
+    } catch {
+      setError('Run input JSON is malformed. Fix syntax errors before starting execution.');
+      return;
+    }
+    if (parsedInput === null || typeof parsedInput !== 'object' || Array.isArray(parsedInput)) {
+      setError('Run input must be a JSON object.');
+      return;
+    }
+
+    setBusy('run');
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await apiRuns.create(
+        activeWorkspace.id,
+        workflow.id,
+        { input: parsedInput as Record<string, unknown> },
+        csrfToken,
+        runIdempotencyKey || undefined,
+      );
+      router.push(`/executions/${response.run.id}`);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        const detailText =
+          err.details.length > 0
+            ? ` ${err.details.map((d) => `${d.field ?? 'run'}: ${d.issue}`).join(' | ')}`
+            : '';
+        setError(`${err.message}${detailText}`);
+      } else {
+        setError('Failed to start workflow run.');
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
   if (!user) {
     return (
       <AppShell title="Workflow Editor">
@@ -226,10 +279,10 @@ export default function WorkflowDetailPage() {
               <CardHeader>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <CardTitle>Phase 3 Draft Configuration Editor</CardTitle>
+                    <CardTitle>Draft Configuration Editor</CardTitle>
                     <CardDescription>
                       Exercises the live workflow API, optimistic locking, and Kahn DAG validator.
-                      Visual React Flow canvas and runtime execution belong to Phase 4+.
+                      Publish a valid deterministic workflow to run it on the Phase 4 engine.
                     </CardDescription>
                   </div>
                 </div>
@@ -341,8 +394,22 @@ export default function WorkflowDetailPage() {
                       </div>
 
                       <p className="text-[11px] text-[#94a3b8]">
-                        Execution capability in Phase 3: <strong>false</strong> (engine runtime
-                        belongs to Phase 4+).
+                        Executable in Phase 4:{' '}
+                        <strong
+                          className={
+                            validation.executableInCurrentPhase
+                              ? 'text-[#5eead4]'
+                              : 'text-[#fbbf24]'
+                          }
+                        >
+                          {validation.executableInCurrentPhase ? 'true' : 'false'}
+                        </strong>
+                        {validation.unsupportedExecutionNodeTypes.length > 0 && (
+                          <span className="block pt-1 text-[#fde68a]">
+                            Unsupported node types in current runtime:{' '}
+                            {validation.unsupportedExecutionNodeTypes.join(', ')}
+                          </span>
+                        )}
                       </p>
 
                       {validation.topologicalOrder.length > 0 && (
@@ -365,6 +432,65 @@ export default function WorkflowDetailPage() {
                         </ul>
                       )}
                     </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <div className="flex items-center gap-2">
+                    <Play className="h-4 w-4 text-[#f59e0b]" />
+                    <CardTitle>Run Published Version</CardTitle>
+                  </div>
+                  <CardDescription>
+                    Executes the immutable active published version via PostgreSQL outbox + BullMQ
+                    worker. Only deterministic Phase 4 nodes are currently executable.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {!workflow.activeVersionId ? (
+                    <p className="text-xs text-[#94a3b8]">
+                      Publish a valid draft version first before starting an execution.
+                    </p>
+                  ) : !can('workflows:execute') ? (
+                    <p className="text-xs text-[#94a3b8]">
+                      Requires <strong>OWNER</strong> or <strong>EDITOR</strong> role to trigger
+                      executions.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-input-json">Execution Input (JSON object)</Label>
+                        <textarea
+                          id="run-input-json"
+                          value={runInputJson}
+                          onChange={(e) => setRunInputJson(e.target.value)}
+                          rows={4}
+                          spellCheck={false}
+                          className="font-mono-tech w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2.5 text-xs text-[#eef2f7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f59e0b]/70"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="run-idem-key">Idempotency-Key (optional)</Label>
+                        <Input
+                          id="run-idem-key"
+                          value={runIdempotencyKey}
+                          onChange={(e) => setRunIdempotencyKey(e.target.value)}
+                          placeholder="e.g. manual-test-001"
+                          maxLength={128}
+                        />
+                      </div>
+                      <Button
+                        onClick={() => void handleRun()}
+                        disabled={busy !== null || workflow.archivedAt !== null}
+                        className="w-full"
+                      >
+                        <Play className="h-4 w-4" />
+                        {busy === 'run'
+                          ? 'Starting Run...'
+                          : `Run Active v${workflow.activeVersionNumber}`}
+                      </Button>
+                    </>
                   )}
                 </CardContent>
               </Card>

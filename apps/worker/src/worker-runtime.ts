@@ -2,25 +2,31 @@ import { randomUUID } from 'node:crypto';
 import { Worker } from 'bullmq';
 import {
   INFRA_SMOKE_QUEUE_NAME,
+  WORKFLOW_EXECUTION_QUEUE_NAME,
   type SmokeTestJobPayload,
   type SmokeTestJobResult,
+  type WorkflowNodeJobPayload,
 } from '@flowforge/contracts';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
 import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
 import type { WorkerConfig } from './config/env';
 import { createValkeyConnection } from './redis';
 import { processSmokeJob } from './smoke-processor';
+import { WorkflowNodeProcessor, type ProcessJobOutcome } from './workflow-processor';
 
 export class WorkerRuntime {
-  private readonly workerId = `worker-${randomUUID().slice(0, 8)}`;
+  private readonly workerId: string;
   private readonly prisma;
-  private worker: Worker<SmokeTestJobPayload, SmokeTestJobResult> | undefined;
-  private connection: ReturnType<typeof createValkeyConnection> | undefined;
+  private smokeWorker: Worker<SmokeTestJobPayload, SmokeTestJobResult> | undefined;
+  private workflowWorker: Worker<WorkflowNodeJobPayload, ProcessJobOutcome> | undefined;
+  private smokeConnection: ReturnType<typeof createValkeyConnection> | undefined;
+  private workflowConnection: ReturnType<typeof createValkeyConnection> | undefined;
 
   constructor(
     private readonly config: WorkerConfig,
     private readonly logger: Logger,
   ) {
+    this.workerId = config.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.prisma = createPrismaClient(config.databaseUrl);
   }
 
@@ -30,29 +36,32 @@ export class WorkerRuntime {
       throw new Error('Worker cannot start: PostgreSQL is unreachable');
     }
 
-    this.connection = createValkeyConnection(this.config.valkeyUrl);
-    const pong = await this.connection.ping();
+    this.smokeConnection = createValkeyConnection(this.config.valkeyUrl);
+    this.workflowConnection = createValkeyConnection(this.config.valkeyUrl);
+
+    const pong = await this.smokeConnection.ping();
     if (pong !== 'PONG') {
       throw new Error('Worker cannot start: Valkey PING failed');
     }
 
-    this.worker = new Worker<SmokeTestJobPayload, SmokeTestJobResult>(
+    // 1. Preserve the Phase 2 infrastructure smoke queue worker separately.
+    this.smokeWorker = new Worker<SmokeTestJobPayload, SmokeTestJobResult>(
       INFRA_SMOKE_QUEUE_NAME,
       async (job) => processSmokeJob(job, this.workerId),
       {
-        connection: this.connection,
+        connection: this.smokeConnection,
         concurrency: this.config.concurrency,
       },
     );
 
-    this.worker.on('completed', (job) => {
+    this.smokeWorker.on('completed', (job) => {
       this.logger.info(
         { event: 'worker_job_completed', jobId: job.id, queue: INFRA_SMOKE_QUEUE_NAME },
         'Processed infrastructure smoke job',
       );
     });
 
-    this.worker.on('failed', (job, error) => {
+    this.smokeWorker.on('failed', (job, error) => {
       this.logger.warn(
         {
           event: 'worker_job_failed',
@@ -64,29 +73,87 @@ export class WorkerRuntime {
       );
     });
 
-    await this.worker.waitUntilReady();
+    // 2. Phase 4 durable workflow execution queue worker.
+    const processor = new WorkflowNodeProcessor({
+      prisma: this.prisma,
+      logger: this.logger,
+      workerId: this.workerId,
+      leaseDurationMs: this.config.leaseDurationMs,
+      heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      maxConcurrencyPerWorkspace: this.config.maxConcurrencyPerWorkspace,
+      defaultNodeTimeoutMs: this.config.defaultNodeTimeoutMs,
+      maxAttempts: this.config.maxAttempts,
+    });
+
+    this.workflowWorker = new Worker<WorkflowNodeJobPayload, ProcessJobOutcome>(
+      WORKFLOW_EXECUTION_QUEUE_NAME,
+      async (job) => processor.processJob(job.data),
+      {
+        connection: this.workflowConnection,
+        concurrency: this.config.concurrency,
+      },
+    );
+
+    this.workflowWorker.on('completed', (job, result) => {
+      this.logger.info(
+        {
+          event: 'workflow_node_job_completed',
+          workerId: this.workerId,
+          jobId: job.id,
+          queue: WORKFLOW_EXECUTION_QUEUE_NAME,
+          outcome: result.status,
+        },
+        'Processed workflow node execution job',
+      );
+    });
+
+    this.workflowWorker.on('failed', (job, error) => {
+      this.logger.warn(
+        {
+          event: 'workflow_node_job_failed',
+          workerId: this.workerId,
+          jobId: job?.id,
+          queue: WORKFLOW_EXECUTION_QUEUE_NAME,
+          errorMessage: sanitizeErrorMessage(error),
+        },
+        'Workflow node execution job failed',
+      );
+    });
+
+    await Promise.all([this.smokeWorker.waitUntilReady(), this.workflowWorker.waitUntilReady()]);
 
     this.logger.info(
       {
         event: 'worker_started',
         workerId: this.workerId,
-        queue: INFRA_SMOKE_QUEUE_NAME,
+        queues: [INFRA_SMOKE_QUEUE_NAME, WORKFLOW_EXECUTION_QUEUE_NAME],
         concurrency: this.config.concurrency,
-        note: 'Phase 2 foundation only; workflow DAG node execution is planned for Phase 4+',
+        maxConcurrencyPerWorkspace: this.config.maxConcurrencyPerWorkspace,
+        leaseDurationMs: this.config.leaseDurationMs,
       },
       'FlowForge AI worker runtime is ready',
     );
   }
 
   async stop(): Promise<void> {
-    if (this.worker) {
-      await this.worker.close();
-      this.worker = undefined;
+    if (this.workflowWorker) {
+      await this.workflowWorker.close();
+      this.workflowWorker = undefined;
     }
 
-    if (this.connection) {
-      this.connection.disconnect();
-      this.connection = undefined;
+    if (this.smokeWorker) {
+      await this.smokeWorker.close();
+      this.smokeWorker = undefined;
+    }
+
+    if (this.workflowConnection) {
+      this.workflowConnection.disconnect();
+      this.workflowConnection = undefined;
+    }
+
+    if (this.smokeConnection) {
+      this.smokeConnection.disconnect();
+      this.smokeConnection = undefined;
     }
 
     await this.prisma.$disconnect();

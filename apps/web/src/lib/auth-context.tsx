@@ -26,8 +26,8 @@ interface AuthContextValue {
   readonly csrfToken: string | null;
   readonly sessionExpired: boolean;
   readonly setActiveWorkspaceId: (workspaceId: string) => void;
-  readonly applySession: (session: AuthMeResponse) => void;
-  readonly refreshSession: () => Promise<AuthMeResponse | null>;
+  readonly applySession: (session: AuthMeResponse, preferredWorkspaceId?: string) => void;
+  readonly refreshSession: (preferredWorkspaceId?: string) => Promise<AuthMeResponse | null>;
   readonly logout: () => Promise<void>;
   readonly handleSessionExpired: () => void;
   readonly can: (permission: WorkspacePermission) => boolean;
@@ -44,12 +44,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
 
-  const applySession = useCallback((session: AuthMeResponse) => {
+  const applySession = useCallback((session: AuthMeResponse, preferredWorkspaceId?: string) => {
     setUser(session.user);
     setWorkspaces(session.workspaces);
     setCsrfToken(session.csrfToken);
     setSessionExpired(false);
     setActiveWorkspaceIdState((prev) => {
+      if (preferredWorkspaceId && session.workspaces.some((w) => w.id === preferredWorkspaceId)) {
+        return preferredWorkspaceId;
+      }
       if (prev && session.workspaces.some((w) => w.id === prev)) {
         return prev;
       }
@@ -65,22 +68,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSessionExpired(expired);
   }, []);
 
-  const refreshSession = useCallback(async (): Promise<AuthMeResponse | null> => {
-    try {
-      const session = await apiAuth.me();
-      applySession(session);
-      return session;
-    } catch (error) {
-      if (error instanceof ApiClientError && error.status === 401) {
+  const refreshSession = useCallback(
+    async (preferredWorkspaceId?: string): Promise<AuthMeResponse | null> => {
+      try {
+        const session = await apiAuth.me();
+        applySession(session, preferredWorkspaceId);
+        return session;
+      } catch (error) {
+        if (error instanceof ApiClientError && error.status === 401) {
+          clearSession(false);
+          return null;
+        }
         clearSession(false);
         return null;
+      } finally {
+        setLoading(false);
       }
-      clearSession(false);
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, [applySession, clearSession]);
+    },
+    [applySession, clearSession],
+  );
 
   useEffect(() => {
     void refreshSession();

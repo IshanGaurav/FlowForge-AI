@@ -6,18 +6,26 @@ import {
   type ApiErrorDetail,
   type AuthMeResponse,
   type CreateWorkflowRequest,
+  type CreateWorkflowRunRequest,
+  type CreateWorkflowRunResponse,
   type CreateWorkspaceRequest,
   type GraphValidationSummary,
+  type ListRunEventsResponse,
+  type ListWorkflowRunsResponse,
   type LivenessResponse,
   type LoginRequest,
   type PaginationMeta,
   type PublishWorkflowResponse,
   type ReadinessResponse,
   type RegisterRequest,
+  type RerunWorkflowRunRequest,
   type UpdateMemberRoleRequest,
   type UpdateWorkflowRequest,
   type UpdateWorkspaceRequest,
   type WorkflowDetail,
+  type WorkflowRunDetail,
+  type WorkflowRunStatus,
+  type WorkflowRunSummary,
   type WorkflowSummary,
   type WorkflowVersionSummary,
   type WorkspaceDetail,
@@ -104,9 +112,10 @@ async function requestSameOrigin<T>(
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
     csrfToken?: string | null;
+    extraHeaders?: Record<string, string>;
   } = {},
 ): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(options.extraHeaders ?? {}) };
   if (options.csrfToken && options.method && options.method !== 'GET') {
     headers['X-CSRF-Token'] = options.csrfToken;
   }
@@ -377,5 +386,80 @@ export const apiWorkflows = {
   listVersions: (workspaceId: string, workflowId: string) =>
     requestSameOrigin<{ versions: WorkflowVersionSummary[] }>(
       `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/versions`,
+    ),
+};
+
+// --- Workflow Executions (Phase 4) ---
+export const apiRuns = {
+  create: (
+    workspaceId: string,
+    workflowId: string,
+    payload: CreateWorkflowRunRequest,
+    csrfToken: string,
+    idempotencyKey?: string,
+  ) =>
+    requestSameOrigin<CreateWorkflowRunResponse>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/runs`,
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+        extraHeaders:
+          idempotencyKey && idempotencyKey.trim().length > 0
+            ? { 'Idempotency-Key': idempotencyKey.trim() }
+            : undefined,
+      },
+    ),
+  list: (
+    workspaceId: string,
+    params: {
+      cursor?: string;
+      limit?: number;
+      workflowId?: string;
+      status?: WorkflowRunStatus;
+    } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.workflowId) qs.set('workflowId', params.workflowId);
+    if (params.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestSameOrigin<ListWorkflowRunsResponse>(
+      `/api/v1/workspaces/${workspaceId}/runs${suffix}`,
+    );
+  },
+  get: (workspaceId: string, runId: string) =>
+    requestSameOrigin<WorkflowRunDetail>(`/api/v1/workspaces/${workspaceId}/runs/${runId}`),
+  events: (workspaceId: string, runId: string, afterSeq = 0, limit = 100) =>
+    requestSameOrigin<ListRunEventsResponse>(
+      `/api/v1/workspaces/${workspaceId}/runs/${runId}/events?afterSeq=${afterSeq}&limit=${limit}`,
+    ),
+  cancel: (workspaceId: string, runId: string, csrfToken: string) =>
+    requestSameOrigin<WorkflowRunSummary>(
+      `/api/v1/workspaces/${workspaceId}/runs/${runId}/cancel`,
+      {
+        method: 'POST',
+        csrfToken,
+      },
+    ),
+  rerun: (
+    workspaceId: string,
+    runId: string,
+    payload: RerunWorkflowRunRequest,
+    csrfToken: string,
+    idempotencyKey?: string,
+  ) =>
+    requestSameOrigin<CreateWorkflowRunResponse>(
+      `/api/v1/workspaces/${workspaceId}/runs/${runId}/rerun`,
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+        extraHeaders:
+          idempotencyKey && idempotencyKey.trim().length > 0
+            ? { 'Idempotency-Key': idempotencyKey.trim() }
+            : undefined,
+      },
     ),
 };
