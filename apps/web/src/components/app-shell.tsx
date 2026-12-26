@@ -118,6 +118,7 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
     { href: '/', label: 'Dashboard', icon: LayoutDashboard, enabled: true },
     { href: '/workflows', label: 'Workflows', icon: GitBranch, enabled: true },
     { href: '/executions', label: 'Executions', icon: PlayCircle, enabled: true },
+    { href: '/credentials', label: 'Credentials', icon: KeyRound, enabled: true },
     {
       href: '/members',
       label: 'Members & RBAC',
@@ -129,7 +130,6 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
 
   const plannedItems = [
     { label: 'Approvals', icon: CheckSquare, phase: 'Phase 8' },
-    { label: 'Credentials', icon: KeyRound, phase: 'Phase 6' },
     { label: 'Observability', icon: Activity, phase: 'Phase 8' },
   ];
 

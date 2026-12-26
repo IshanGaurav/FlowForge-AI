@@ -8,12 +8,14 @@ import {
   type DependencyHealth,
   type WorkflowNodeJobPayload,
 } from '@flowforge/contracts';
+import { CredentialCipher, createDefaultConnectorRegistry } from '@flowforge/connectors';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
 import { createLogger, sanitizeErrorMessage } from '@flowforge/telemetry';
 import { loadSchedulerEnv } from './config/env';
 import { SchedulerRuntime } from './scheduler-runtime';
 import { OutboxDispatcher } from './services/outbox-dispatcher.service';
 import { RecoveryReconciler } from './services/recovery-reconciler.service';
+import { ScheduleTriggerService } from './services/schedule-trigger.service';
 
 function loadRootEnv(): void {
   const candidates = [
@@ -68,13 +70,32 @@ export function createLiveSchedulerRuntime(
     queueName: WORKFLOW_EXECUTION_QUEUE_NAME,
   });
 
+  let credentialCipher: CredentialCipher | null = null;
+  if (config.credentialEncryptionKeys.length > 0) {
+    credentialCipher = CredentialCipher.fromEnv(
+      config.credentialEncryptionKeyVersion,
+      config.credentialEncryptionKeys,
+    );
+  }
+
   const reconciler = new RecoveryReconciler({
     prisma,
     queue,
     logger,
+    connectorRegistry: createDefaultConnectorRegistry(),
+    credentialCipher,
+    connectorPolicy: {
+      fixtureModeEnabled: config.connectorFixtureModeEnabled,
+      allowLiveWrites: config.connectorLiveWritesEnabled,
+      httpAllowedHosts: [],
+      httpAllowedPorts: [443],
+      requestTimeoutMs: 5000,
+    },
     reconcileGraceMs: config.reconcileGraceMs,
     defaultMaxAttempts: config.workerMaxAttempts,
   });
+
+  const scheduleTriggers = new ScheduleTriggerService({ prisma, logger });
 
   const checkValkey = async (): Promise<DependencyHealth> => {
     const startedAt = Date.now();
@@ -101,6 +122,7 @@ export function createLiveSchedulerRuntime(
     outboxPollIntervalMs: config.outboxPollIntervalMs,
     recoveryIntervalMs: config.recoveryIntervalMs,
     reconcileIntervalMs: config.reconcileIntervalMs,
+    schedulePollIntervalMs: config.triggerPollIntervalMs,
     logger,
     checkDatabase: () => checkDatabaseHealth(prisma, 2000),
     checkValkey,
@@ -114,6 +136,9 @@ export function createLiveSchedulerRuntime(
     },
     reconcileTick: async () => {
       await reconciler.reconcileStaleReadyNodes(config.outboxBatchSize);
+    },
+    scheduleTick: async () => {
+      await scheduleTriggers.processDueSchedules(config.outboxBatchSize);
     },
     closeConnections: async () => {
       await queue.close();

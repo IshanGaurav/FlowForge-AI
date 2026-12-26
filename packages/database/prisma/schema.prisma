@@ -60,8 +60,12 @@ model Workspace {
   nodeRuns         NodeRun[]
   edgeRuns         EdgeRun[]
   nodeAttempts     NodeAttempt[]
-  outboxItems      Outbox[]
-  executionEvents  ExecutionEvent[]
+  outboxItems       Outbox[]
+  executionEvents   ExecutionEvent[]
+  credentials       Credential[]
+  triggers          Trigger[]
+  webhookDeliveries WebhookDelivery[]
+  effects           Effect[]
 
   @@map("workspaces")
 }
@@ -99,6 +103,7 @@ model Workflow {
   versions        WorkflowVersion[] @relation("WorkflowVersions")
   activeVersion   WorkflowVersion?  @relation("WorkflowActiveVersion", fields: [workspaceId, id, activeVersionId], references: [workspaceId, workflowId, id], onDelete: NoAction, onUpdate: NoAction)
   runs            WorkflowRun[]     @relation("WorkflowRuns")
+  triggers        Trigger[]         @relation("WorkflowTriggers")
 
   @@unique([workspaceId, id], map: "uq_workflows_workspace_id")
   @@index([workspaceId, updatedAt(sort: Desc)], map: "idx_workflows_workspace_updated")
@@ -121,6 +126,7 @@ model WorkflowVersion {
   publishedBy       User?         @relation("WorkflowVersionPublishedBy", fields: [publishedByUserId], references: [id], onDelete: SetNull)
   activeForWorkflow Workflow[]    @relation("WorkflowActiveVersion")
   runs              WorkflowRun[] @relation("WorkflowVersionRuns")
+  triggers          Trigger[]     @relation("WorkflowVersionTriggers")
 
   @@unique([workspaceId, id], map: "uq_workflow_versions_workspace_id")
   @@unique([workspaceId, workflowId, id], map: "uq_workflow_versions_ws_wf_id")
@@ -216,10 +222,14 @@ model WorkflowRun {
   id                 String            @id @default(uuid()) @db.Uuid
   workspaceId        String            @map("workspace_id") @db.Uuid
   workflowId         String            @map("workflow_id") @db.Uuid
-  workflowVersionId  String            @map("workflow_version_id") @db.Uuid
-  initiatedByUserId  String?           @map("initiated_by_user_id") @db.Uuid
-  triggerType        TriggerKind       @default(MANUAL) @map("trigger_type")
-  input              Json              @default("{}") @db.JsonB
+  workflowVersionId    String            @map("workflow_version_id") @db.Uuid
+  initiatedByUserId    String?           @map("initiated_by_user_id") @db.Uuid
+  triggerType          TriggerKind       @default(MANUAL) @map("trigger_type")
+  triggerId            String?           @map("trigger_id") @db.Uuid
+  triggerOccurrenceKey String?           @map("trigger_occurrence_key") @db.VarChar(256)
+  webhookDeliveryId    String?           @map("webhook_delivery_id") @db.Uuid
+  actorType            String            @default("USER") @map("actor_type") @db.VarChar(32)
+  input                Json              @default("{}") @db.JsonB
   status             WorkflowRunStatus @default(QUEUED)
   idempotencyKey     String?           @map("idempotency_key") @db.VarChar(128)
   requestFingerprint String?           @map("request_fingerprint") @db.VarChar(64)
@@ -239,14 +249,18 @@ model WorkflowRun {
   initiatedBy     User?            @relation("WorkflowRunInitiatedBy", fields: [initiatedByUserId], references: [id], onDelete: SetNull)
   parentRun       WorkflowRun?     @relation("WorkflowRunReruns", fields: [workspaceId, parentRunId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction, map: "fk_workflow_runs_parent")
   childRuns       WorkflowRun[]    @relation("WorkflowRunReruns")
+  trigger         Trigger?         @relation("TriggerRuns", fields: [workspaceId, workflowId, triggerId], references: [workspaceId, workflowId, id], onDelete: Restrict, map: "fk_workflow_runs_ws_wf_trigger")
+  webhookDelivery WebhookDelivery? @relation("WebhookDeliveryRuns", fields: [workspaceId, webhookDeliveryId], references: [workspaceId, id], onDelete: Restrict, map: "fk_workflow_runs_ws_webhook_delivery")
   nodeRuns        NodeRun[]
   edgeRuns        EdgeRun[]
   events          ExecutionEvent[]
+  effects         Effect[]
 
   @@unique([workspaceId, id], map: "uq_workflow_runs_workspace_id")
   @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "idx_workflow_runs_ws_created_id")
   @@index([workspaceId, workflowId, createdAt(sort: Desc)], map: "idx_workflow_runs_ws_wf_created")
   @@index([workspaceId, status], map: "idx_workflow_runs_ws_status")
+  @@index([workspaceId, triggerId], map: "idx_workflow_runs_ws_trigger")
   @@map("workflow_runs")
 }
 
@@ -276,6 +290,7 @@ model NodeRun {
   run         WorkflowRun   @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_node_runs_ws_run")
   attempts    NodeAttempt[]
   outboxItems Outbox[]
+  effects     Effect[]
 
   @@unique([runId, nodeId], map: "uq_node_runs_run_node")
   @@unique([workspaceId, id], map: "uq_node_runs_workspace_id")
@@ -373,4 +388,150 @@ model ExecutionEvent {
   @@unique([runId, seq], map: "uq_execution_events_run_seq")
   @@index([workspaceId, runId, seq], map: "idx_execution_events_ws_run_seq")
   @@map("execution_events")
+}
+
+// ============================================================
+// Phase 6 — Credentials, Triggers, Webhooks & External Effects
+// ============================================================
+
+enum CredentialType {
+  GITHUB_APP_INSTALLATION
+  GITHUB_TOKEN
+  GITHUB_WEBHOOK_SECRET
+  SLACK_BOT_TOKEN
+  SLACK_WEBHOOK
+  HTTP_BEARER
+  HTTP_API_KEY
+}
+
+enum EffectStatus {
+  INTENT_RECORDED
+  IN_FLIGHT
+  CONFIRMED
+  DEFINITELY_FAILED
+  NEEDS_REVIEW
+}
+
+enum WebhookDeliveryStatus {
+  ACCEPTED
+  IGNORED
+  REJECTED
+  CONFLICT
+}
+
+model Credential {
+  id               String         @id @default(uuid()) @db.Uuid
+  workspaceId      String         @map("workspace_id") @db.Uuid
+  type             CredentialType
+  label            String         @db.VarChar(120)
+  ciphertext       Bytes
+  nonce            Bytes
+  authTag          Bytes          @map("auth_tag")
+  keyVersion       String         @map("key_version") @db.VarChar(32)
+  metadata         Json           @default("{}") @db.JsonB
+  isFixture        Boolean        @default(false) @map("is_fixture")
+  lastTestStatus   String?        @map("last_test_status") @db.VarChar(32)
+  lastTestedAt     DateTime?      @map("last_tested_at") @db.Timestamptz(6)
+  revokedAt        DateTime?      @map("revoked_at") @db.Timestamptz(6)
+  createdByUserId  String?        @map("created_by_user_id") @db.Uuid
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace         Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  triggers          Trigger[]         @relation("TriggerCredential")
+  webhookDeliveries WebhookDelivery[] @relation("WebhookConnection")
+
+  @@unique([workspaceId, id], map: "uq_credentials_workspace_id")
+  @@index([workspaceId, type, revokedAt], map: "idx_credentials_ws_type_revoked")
+  @@map("credentials")
+}
+
+model Trigger {
+  id                String      @id @default(uuid()) @db.Uuid
+  workspaceId       String      @map("workspace_id") @db.Uuid
+  workflowId        String      @map("workflow_id") @db.Uuid
+  workflowVersionId String      @map("workflow_version_id") @db.Uuid
+  type              TriggerKind
+  name              String      @db.VarChar(120)
+  enabled           Boolean     @default(true)
+  config            Json        @default("{}") @db.JsonB
+  credentialId      String?     @map("credential_id") @db.Uuid
+  timeZone          String      @default("UTC") @map("time_zone") @db.VarChar(32)
+  nextDueAt         DateTime?   @map("next_due_at") @db.Timestamptz(6)
+  lastTriggeredAt   DateTime?   @map("last_triggered_at") @db.Timestamptz(6)
+  skippedCount      Int         @default(0) @map("skipped_count")
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace       Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  workflow        Workflow        @relation("WorkflowTriggers", fields: [workspaceId, workflowId], references: [workspaceId, id], onDelete: Cascade, map: "fk_triggers_ws_wf")
+  workflowVersion WorkflowVersion @relation("WorkflowVersionTriggers", fields: [workspaceId, workflowId, workflowVersionId], references: [workspaceId, workflowId, id], onDelete: Restrict, map: "fk_triggers_ws_wf_version")
+  credential      Credential?     @relation("TriggerCredential", fields: [workspaceId, credentialId], references: [workspaceId, id], onDelete: Restrict, map: "fk_triggers_ws_credential")
+  runs            WorkflowRun[]   @relation("TriggerRuns")
+
+  @@unique([workspaceId, id], map: "uq_triggers_workspace_id")
+  @@unique([workspaceId, workflowId, id], map: "uq_triggers_ws_wf_id")
+  @@index([enabled, type, nextDueAt], map: "idx_triggers_enabled_schedule_due")
+  @@index([workspaceId, workflowId], map: "idx_triggers_ws_wf")
+  @@index([workspaceId, credentialId], map: "idx_triggers_ws_credential")
+  @@map("triggers")
+}
+
+model WebhookDelivery {
+  id                 String                @id @default(uuid()) @db.Uuid
+  workspaceId        String                @map("workspace_id") @db.Uuid
+  source             String                @db.VarChar(32)
+  connectionId       String                @map("connection_id") @db.Uuid
+  externalDeliveryId String                @map("external_delivery_id") @db.VarChar(128)
+  eventName          String                @map("event_name") @db.VarChar(64)
+  eventAction        String?               @map("event_action") @db.VarChar(64)
+  repository         String?               @db.VarChar(200)
+  installationId     String?               @map("installation_id") @db.VarChar(64)
+  payloadDigest      String                @map("payload_digest") @db.VarChar(64)
+  sanitizedPayload   Json                  @default("{}") @map("sanitized_payload") @db.JsonB
+  status             WebhookDeliveryStatus @default(ACCEPTED)
+  errorCode          String?               @map("error_code") @db.VarChar(64)
+  receivedAt         DateTime              @default(now()) @map("received_at") @db.Timestamptz(6)
+
+  workspace  Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  connection Credential    @relation("WebhookConnection", fields: [workspaceId, connectionId], references: [workspaceId, id], onDelete: Restrict, map: "fk_webhook_deliveries_ws_connection")
+  runs       WorkflowRun[] @relation("WebhookDeliveryRuns")
+
+  @@unique([workspaceId, id], map: "uq_webhook_deliveries_workspace_id")
+  @@unique([workspaceId, source, connectionId, externalDeliveryId], map: "uq_webhook_deliveries_scope_id")
+  @@index([workspaceId, connectionId, receivedAt(sort: Desc)], map: "idx_webhook_deliveries_lookup")
+  @@map("webhook_deliveries")
+}
+
+model Effect {
+  id                  String       @id @default(uuid()) @db.Uuid
+  workspaceId         String       @map("workspace_id") @db.Uuid
+  runId               String       @map("run_id") @db.Uuid
+  nodeRunId           String       @map("node_run_id") @db.Uuid
+  logicalEffectKey    String       @map("logical_effect_key") @db.VarChar(128)
+  connectorKind       String       @map("connector_kind") @db.VarChar(32)
+  action              String       @db.VarChar(64)
+  transportMode       String       @default("fixture") @map("transport_mode") @db.VarChar(16)
+  requestDigest       String       @map("request_digest") @db.VarChar(64)
+  status              EffectStatus @default(INTENT_RECORDED)
+  externalRef         String?      @map("external_ref") @db.VarChar(256)
+  sanitizedMeta       Json         @default("{}") @map("sanitized_meta") @db.JsonB
+  outcome             Json?        @db.JsonB
+  errorCode           String?      @map("error_code") @db.VarChar(64)
+  errorMessage        String?      @map("error_message") @db.VarChar(512)
+  reconciliationCount Int          @default(0) @map("reconciliation_count")
+  reconciliationLog   Json         @default("[]") @map("reconciliation_log") @db.JsonB
+  sentAt              DateTime?    @map("sent_at") @db.Timestamptz(6)
+  resolvedAt          DateTime?    @map("resolved_at") @db.Timestamptz(6)
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run       WorkflowRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_effects_ws_run")
+  nodeRun   NodeRun     @relation(fields: [workspaceId, runId, nodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_effects_ws_run_node")
+
+  @@unique([workspaceId, logicalEffectKey], map: "uq_effects_ws_logical_key")
+  @@index([workspaceId, status, updatedAt], map: "idx_effects_ws_status_updated")
+  @@index([runId, nodeRunId], map: "idx_effects_run_node")
+  @@map("effects")
 }

@@ -41,6 +41,7 @@ import {
   Save,
   ShieldAlert,
   Undo2,
+  Webhook,
   X,
 } from 'lucide-react';
 import {
@@ -80,6 +81,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { NodeInspector } from './node-inspector';
 import { NodePalette } from './node-palette';
+import { TriggersModal } from './triggers-modal';
 import { ValidationPanel } from './validation-panel';
 import { VersionHistoryModal } from './version-history-modal';
 import { WorkflowNodeCard } from './workflow-node';
@@ -118,6 +120,7 @@ function WorkflowEditorInner({ workflowId }: WorkflowEditorWorkspaceProps) {
   const [showPaletteMobile, setShowPaletteMobile] = useState(false);
   const [showInspectorMobile, setShowInspectorMobile] = useState(false);
   const [showVersionsModal, setShowVersionsModal] = useState(false);
+  const [showTriggersModal, setShowTriggersModal] = useState(false);
   const [showJsonDrawer, setShowJsonDrawer] = useState(false);
   const [jsonText, setJsonText] = useState('');
   const [jsonError, setJsonError] = useState<string | null>(null);
@@ -901,6 +904,16 @@ function WorkflowEditorInner({ workflowId }: WorkflowEditorWorkspaceProps) {
               type="button"
               variant="secondary"
               size="sm"
+              onClick={() => setShowTriggersModal(true)}
+              data-testid="triggers-btn"
+            >
+              <Webhook className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Triggers</span>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => void runValidation()}
               disabled={busy !== null}
             >
@@ -1104,6 +1117,7 @@ function WorkflowEditorInner({ workflowId }: WorkflowEditorWorkspaceProps) {
               } overflow-hidden border-l border-[#263042] lg:static lg:block lg:w-auto`}
             >
               <NodeInspector
+                workspaceId={activeWorkspace?.id ?? null}
                 node={selectedNode}
                 errors={validation?.errors ?? []}
                 readOnly={readOnly}
@@ -1127,6 +1141,19 @@ function WorkflowEditorInner({ workflowId }: WorkflowEditorWorkspaceProps) {
           canRestore={!readOnly}
           onRestore={handleRestoreVersionAsDraft}
           onClose={() => setShowVersionsModal(false)}
+        />
+      )}
+
+      {/* Webhook & Schedule Triggers Modal */}
+      {showTriggersModal && activeWorkspace && workflow && (
+        <TriggersModal
+          workspaceId={activeWorkspace.id}
+          workflowId={workflow.id}
+          activeVersionId={workflow.activeVersionId}
+          versions={versions}
+          csrfToken={csrfToken}
+          canWrite={can('workflows:write') && workflow.archivedAt === null}
+          onClose={() => setShowTriggersModal(false)}
         />
       )}
 

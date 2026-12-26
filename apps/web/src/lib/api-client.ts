@@ -5,10 +5,15 @@ import {
   type AddMemberRequest,
   type ApiErrorDetail,
   type AuthMeResponse,
+  type CreateCredentialRequest,
+  type CreateTriggerRequest,
   type CreateWorkflowRequest,
   type CreateWorkflowRunRequest,
   type CreateWorkflowRunResponse,
   type CreateWorkspaceRequest,
+  type CredentialReference,
+  type CredentialSummary,
+  type CredentialTestResult,
   type GraphValidationSummary,
   type ListRunEventsResponse,
   type ListWorkflowRunsResponse,
@@ -17,17 +22,23 @@ import {
   type PaginationMeta,
   type PublishWorkflowResponse,
   type ReadinessResponse,
+  type ReconcileEffectResponse,
   type RegisterRequest,
   type RerunWorkflowRunRequest,
+  type TriggerSummary,
+  type UpdateCredentialRequest,
   type UpdateMemberRoleRequest,
+  type UpdateTriggerRequest,
   type UpdateWorkflowRequest,
   type UpdateWorkspaceRequest,
+  type WebhookDeliverySummary,
   type WorkflowDetail,
   type WorkflowListStatusFilter,
   type WorkflowRunDetail,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
   type WorkflowSummary,
+  type WorkflowTemplate,
   type WorkflowVersionSummary,
   type WorkspaceDashboardSummary,
   type WorkspaceDetail,
@@ -480,5 +491,118 @@ export const apiRuns = {
             ? { 'Idempotency-Key': idempotencyKey.trim() }
             : undefined,
       },
+    ),
+  reconcileEffect: (workspaceId: string, runId: string, effectId: string, csrfToken: string) =>
+    requestSameOrigin<ReconcileEffectResponse>(
+      `/api/v1/workspaces/${workspaceId}/runs/${runId}/effects/${effectId}/reconcile`,
+      {
+        method: 'POST',
+        csrfToken,
+      },
+    ),
+};
+
+// --- Credentials (Phase 6, OWNER write-only vault) ---
+export const apiCredentials = {
+  list: (workspaceId: string) =>
+    requestSameOrigin<{ credentials: CredentialSummary[] }>(
+      `/api/v1/workspaces/${workspaceId}/credentials`,
+    ),
+  listReferences: (workspaceId: string) =>
+    requestSameOrigin<{ references: CredentialReference[] }>(
+      `/api/v1/workspaces/${workspaceId}/credentials/references`,
+    ),
+  create: (workspaceId: string, payload: CreateCredentialRequest, csrfToken: string) =>
+    requestSameOrigin<CredentialSummary>(`/api/v1/workspaces/${workspaceId}/credentials`, {
+      method: 'POST',
+      body: payload,
+      csrfToken,
+    }),
+  update: (
+    workspaceId: string,
+    credentialId: string,
+    payload: UpdateCredentialRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<CredentialSummary>(
+      `/api/v1/workspaces/${workspaceId}/credentials/${credentialId}`,
+      {
+        method: 'PATCH',
+        body: payload,
+        csrfToken,
+      },
+    ),
+  test: (workspaceId: string, credentialId: string, csrfToken: string) =>
+    requestSameOrigin<CredentialTestResult>(
+      `/api/v1/workspaces/${workspaceId}/credentials/${credentialId}/test`,
+      {
+        method: 'POST',
+        csrfToken,
+      },
+    ),
+  revoke: (workspaceId: string, credentialId: string, csrfToken: string) =>
+    requestSameOrigin<CredentialSummary>(
+      `/api/v1/workspaces/${workspaceId}/credentials/${credentialId}`,
+      {
+        method: 'DELETE',
+        csrfToken,
+      },
+    ),
+};
+
+// --- Triggers & Webhook Deliveries (Phase 6) ---
+export const apiTriggers = {
+  list: (workspaceId: string, workflowId: string) =>
+    requestSameOrigin<{ triggers: TriggerSummary[] }>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/triggers`,
+    ),
+  create: (
+    workspaceId: string,
+    workflowId: string,
+    payload: CreateTriggerRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<TriggerSummary>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/triggers`,
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+      },
+    ),
+  update: (
+    workspaceId: string,
+    workflowId: string,
+    triggerId: string,
+    payload: UpdateTriggerRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<TriggerSummary>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/triggers/${triggerId}`,
+      {
+        method: 'PATCH',
+        body: payload,
+        csrfToken,
+      },
+    ),
+  remove: (workspaceId: string, workflowId: string, triggerId: string, csrfToken: string) =>
+    requestSameOrigin<{ ok: true }>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/triggers/${triggerId}`,
+      {
+        method: 'DELETE',
+        csrfToken,
+      },
+    ),
+  listDeliveries: (workspaceId: string, triggerId: string) =>
+    requestSameOrigin<{ deliveries: WebhookDeliverySummary[] }>(
+      `/api/v1/workspaces/${workspaceId}/triggers/${triggerId}/deliveries`,
+    ),
+};
+
+// --- Templates (Phase 6) ---
+export const apiTemplates = {
+  list: (workspaceId: string) =>
+    requestSameOrigin<{ templates: WorkflowTemplate[] }>(
+      `/api/v1/workspaces/${workspaceId}/templates`,
     ),
 };

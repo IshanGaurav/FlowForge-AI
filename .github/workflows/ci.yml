@@ -148,6 +148,15 @@ jobs:
       - name: Build all packages and applications
         run: pnpm run build
 
+      - name: Generate disposable CI credential encryption key
+        run: |
+          KEY_B64=$(openssl rand -base64 32 | tr -d '\n')
+          echo "::add-mask::${KEY_B64}"
+          echo "CREDENTIAL_ENCRYPTION_KEY_VERSION=v1" >> "$GITHUB_ENV"
+          echo "CREDENTIAL_ENCRYPTION_KEYS=v1:${KEY_B64}" >> "$GITHUB_ENV"
+          echo "CONNECTOR_FIXTURE_MODE_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CONNECTOR_LIVE_WRITES_ENABLED=false" >> "$GITHUB_ENV"
+
       - name: Run integration tests
         run: pnpm run test:integration
 
@@ -156,6 +165,9 @@ jobs:
 
       - name: Run worker crash recovery experiment
         run: pnpm run test:crash-experiment
+
+      - name: Run external effect crash recovery experiment
+        run: pnpm run test:effect-crash-experiment
 
   e2e:
     name: Playwright E2E (Visual Studio & Live SSE)
@@ -254,6 +266,15 @@ jobs:
 
       - name: Build all packages and applications
         run: pnpm run build
+
+      - name: Generate disposable CI credential encryption key for E2E
+        run: |
+          KEY_B64=$(openssl rand -base64 32 | tr -d '\n')
+          echo "::add-mask::${KEY_B64}"
+          echo "CREDENTIAL_ENCRYPTION_KEY_VERSION=v1" >> "$GITHUB_ENV"
+          echo "CREDENTIAL_ENCRYPTION_KEYS=v1:${KEY_B64}" >> "$GITHUB_ENV"
+          echo "CONNECTOR_FIXTURE_MODE_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CONNECTOR_LIVE_WRITES_ENABLED=false" >> "$GITHUB_ENV"
 
       - name: Run Playwright E2E suite against live stack
         run: |

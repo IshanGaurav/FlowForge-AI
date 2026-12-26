@@ -19,9 +19,11 @@ import {
   UpdateMemberRoleSchema,
   UpdateWorkspaceSchema,
   UserIdSchema,
+  WORKFLOW_TEMPLATES,
   type WorkspaceDashboardSummary,
   type WorkspaceDetail,
   type WorkspaceMember,
+  type WorkflowTemplate,
 } from '@flowforge/contracts';
 import type { AuthenticatedRequest } from '../auth/auth.types';
 import { CsrfGuard } from '../auth/csrf.guard';
@@ -69,6 +71,14 @@ export class WorkspacesController {
   @ApiOperation({ summary: 'Read real PostgreSQL-aggregated workspace dashboard summary' })
   async getDashboard(@Req() req: AuthenticatedRequest): Promise<WorkspaceDashboardSummary> {
     return this.workspacesService.getDashboardSummary(req.workspaceMembership!.workspaceId);
+  }
+
+  @Get(':wid/templates')
+  @UseGuards(WorkspacePermissionGuard)
+  @RequirePermission('workflows:read')
+  @ApiOperation({ summary: 'List original FlowForge AI workflow templates (fixture-ready)' })
+  listTemplates(): { templates: readonly WorkflowTemplate[] } {
+    return { templates: WORKFLOW_TEMPLATES };
   }
 
   @Patch(':wid')

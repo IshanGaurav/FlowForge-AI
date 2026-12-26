@@ -118,4 +118,40 @@ export class ApiConfigService {
   get sseBatchSize(): number {
     return this.config.sseBatchSize;
   }
+
+  get credentialEncryptionKeyVersion(): string {
+    return this.config.credentialEncryptionKeyVersion;
+  }
+
+  get credentialEncryptionKeys(): string {
+    return this.config.credentialEncryptionKeys;
+  }
+
+  get connectorFixtureModeEnabled(): boolean {
+    return this.config.connectorFixtureModeEnabled;
+  }
+
+  get connectorLiveWritesEnabled(): boolean {
+    return this.config.connectorLiveWritesEnabled;
+  }
+
+  get httpConnectorAllowedHosts(): readonly string[] {
+    return this.config.httpConnectorAllowedHosts;
+  }
+
+  get httpConnectorAllowedPorts(): readonly number[] {
+    return this.config.httpConnectorAllowedPorts;
+  }
+
+  get connectorMaxRequestsPerWorkspacePerMin(): number {
+    return this.config.connectorMaxRequestsPerWorkspacePerMin;
+  }
+
+  get connectorMaxRequestsGlobalPerMin(): number {
+    return this.config.connectorMaxRequestsGlobalPerMin;
+  }
+
+  get webhookRateLimitMaxPerMin(): number {
+    return this.config.webhookRateLimitMaxPerMin;
+  }
 }

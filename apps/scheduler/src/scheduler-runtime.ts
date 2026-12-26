@@ -15,12 +15,14 @@ export interface SchedulerRuntimeDependencies {
   readonly outboxPollIntervalMs?: number;
   readonly recoveryIntervalMs?: number;
   readonly reconcileIntervalMs?: number;
+  readonly schedulePollIntervalMs?: number;
   readonly logger: Logger;
   readonly checkDatabase: () => Promise<DependencyHealth>;
   readonly checkValkey: () => Promise<DependencyHealth>;
   readonly dispatchOutboxTick?: () => Promise<void>;
   readonly recoveryTick?: () => Promise<void>;
   readonly reconcileTick?: () => Promise<void>;
+  readonly scheduleTick?: () => Promise<void>;
   readonly closeConnections: () => Promise<void>;
 }
 
@@ -34,12 +36,11 @@ const IMPLEMENTED_CAPABILITIES = [
   'expired-lease-recovery',
   'retry-scheduling',
   'queue-to-db-reconciliation',
-] as const;
-
-const PLANNED_CAPABILITIES = [
   'scheduled-workflow-triggers',
   'external-effect-reconciliation',
 ] as const;
+
+const PLANNED_CAPABILITIES = ['human-approval-timeouts'] as const;
 
 /**
  * Independent scheduler & reconciler process.
@@ -53,9 +54,11 @@ export class SchedulerRuntime {
   private outboxTimer: NodeJS.Timeout | undefined;
   private recoveryTimer: NodeJS.Timeout | undefined;
   private reconcileTimer: NodeJS.Timeout | undefined;
+  private scheduleTimer: NodeJS.Timeout | undefined;
   private outboxRunning = false;
   private recoveryRunning = false;
   private reconcileRunning = false;
+  private scheduleRunning = false;
 
   constructor(private readonly deps: SchedulerRuntimeDependencies) {}
 
@@ -107,6 +110,14 @@ export class SchedulerRuntime {
         void this.runReconcileLoop();
       }, interval);
       this.reconcileTimer.unref?.();
+    }
+
+    if (this.deps.scheduleTick) {
+      const interval = this.deps.schedulePollIntervalMs ?? 1000;
+      this.scheduleTimer = setInterval(() => {
+        void this.runScheduleLoop();
+      }, interval);
+      this.scheduleTimer.unref?.();
     }
 
     this.deps.logger.info(
@@ -174,6 +185,23 @@ export class SchedulerRuntime {
     }
   }
 
+  private async runScheduleLoop(): Promise<void> {
+    if (this.scheduleRunning || this.state !== 'running' || !this.deps.scheduleTick) {
+      return;
+    }
+    this.scheduleRunning = true;
+    try {
+      await this.deps.scheduleTick();
+    } catch (error) {
+      this.deps.logger.warn(
+        { event: 'scheduler_schedule_tick_error', errorMessage: sanitizeErrorMessage(error) },
+        'Schedule trigger tick failed',
+      );
+    } finally {
+      this.scheduleRunning = false;
+    }
+  }
+
   private async runHeartbeatTick(): Promise<void> {
     const [dbHealth, valkeyHealth] = await Promise.all([
       this.deps.checkDatabase(),
@@ -217,6 +245,10 @@ export class SchedulerRuntime {
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = undefined;
+    }
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = undefined;
     }
 
     await this.deps.closeConnections();

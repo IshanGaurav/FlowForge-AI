@@ -7,6 +7,7 @@ export * from './retry-policy';
 export * from './data-path';
 export * from './runtime-resolver';
 export * from './executors';
+export * from './cron';
 
 export interface RunTransaction {
   readonly id: string;

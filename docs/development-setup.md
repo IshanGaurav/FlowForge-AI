@@ -86,9 +86,14 @@ pnpm queue:smoke
 pnpm exec playwright install chromium   # one-time on fresh hosts
 pnpm test:e2e
 
+# Real external-effect crash & reconciliation experiments (Experiments A & B)
+pnpm test:effect-crash-experiment
+
 # Production build of all packages and apps
 pnpm build
 ```
+
+> **Credential Vault Key:** Copy `.env.example` to `.env` and populate `CREDENTIAL_ENCRYPTION_KEYS` with a base64-encoded 32-byte key (e.g., `v1:<base64>`). Never commit `.env` or print generated keys. CI generates a disposable encryption key per run using `openssl rand -base64 32`.
 
 ## 7. Running Locally & Manual Browser Verification
 

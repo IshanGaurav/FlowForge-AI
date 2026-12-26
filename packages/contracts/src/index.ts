@@ -9,5 +9,8 @@ export * from './permissions';
 export * from './workspaces';
 export * from './workflow-graph';
 export * from './workflows';
+export * from './credentials';
+export * from './triggers';
+export * from './templates';
 export * from './runs';
 export * from './dashboard';

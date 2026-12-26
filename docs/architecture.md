@@ -1,4 +1,4 @@
-# FlowForge AI — Architecture (Phase 5 Baseline)
+# FlowForge AI — Architecture (Phase 6 Baseline)
 
 This document aligns the implemented Phase 5 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
 
@@ -199,5 +199,16 @@ sequenceDiagram
 ## 7. Security Requirements Carried Forward
 
 - **Phase 3 Auth Seed Contract:** Login rejects any stored `passwordHash` not matching `$argon2id$` before verification. Production deployments must never run `pnpm db:seed`.
-- **Phase 5+ Scheduled Cron Validation:** User-supplied cron expressions must be validated before parsing with max length (`<= 100` chars), ASCII allowlist, 5-field UTC syntax, bounded expansion limits, minimum interval (`>= 1 minute`), and `cron-parser >= 5.10.1`.
-- **Phase 5+ Remaining Roadmap:** React Flow visual canvas, SSE live timelines, GitHub/Slack/SSRF-safe HTTP connectors, encrypted credentials, external effect ledger, AI agent harness, MCP adapter, and human approvals.
+- **Phase 6+ Remaining Roadmap:** AI agent harness (`aiAgent`), MCP tool integration, and human-in-the-loop approval execution (`humanApproval`, required before enabling real live external writes).
+
+## 8. External Integrations, Vault, Triggers & Effect Ledger (Phase 6)
+
+- **Encrypted Credential Vault ([ADR-009](decisions/ADR-009-credential-vault-and-key-rotation.md)):** AES-256-GCM with 256-bit environment keyring (`CREDENTIAL_ENCRYPTION_KEYS`), fresh 96-bit nonces, 128-bit auth tags, AAD bound to `(workspaceId, credentialId, type, keyVersion)`, OWNER-only `credentials:manage`, safe `/references` projection for editors, and strict write-only UI (`/credentials`).
+- **Connectors, SSRF Policy & External Effect Ledger ([ADR-010](decisions/ADR-010-connectors-ssrf-and-external-effects.md)):**
+  - Pure DAG engine stays in `@flowforge/engine`; GitHub (`getIssue`, `listIssues`, `listPullRequests`, `getChecks`, fixture `addComment`/`addLabels`), Slack (`slackNotify`), and HTTP (`httpRequest`) adapters live in `@flowforge/connectors`.
+  - Centralized SSRF defense (`ipaddr.js@2.2.0`): HTTPS-only production targets, blocked private/loopback/metadata/link-local ranges, DNS pinning + TLS SNI, host/port allowlist, disabled redirects by default, cross-origin auth stripping, decompressed size caps, and no proxy env inheritance.
+  - Cluster-wide atomic `ValkeyConnectorQuota` Lua limiter (fails closed with `DEPENDENCY_UNAVAILABLE` if Valkey is unreachable).
+  - 3-phase External Effect Ledger (`INTENT_RECORDED` → `IN_FLIGHT` → `CONFIRMED` / `DEFINITELY_FAILED` / `NEEDS_REVIEW`) integrated into `WorkflowNodeProcessor` and `RecoveryReconciler`. Ambiguous writes transition to `NEEDS_REVIEW` and are never masked by `CANCELLED` or `SUCCEEDED`. Live external writes remain gated (`422 LIVE_WRITE_APPROVAL_REQUIRED`) until Phase 8.
+- **Signed Webhooks & Durable UTC Schedules ([ADR-011](decisions/ADR-011-webhooks-and-durable-scheduled-triggers.md)):**
+  - `POST /api/v1/webhooks/github/:connectionId` enforces raw-body 256 KiB cap, fail-closed Valkey quota, HMAC-SHA256 `timingSafeEqual`, delivery deduplication + `409` payload-digest conflict detection, and multi-trigger atomic fan-out via shared `createWorkflowRunInTx`.
+  - `ScheduleTriggerService` uses `cron-parser@5.10.7` (max 100 chars, ASCII 5-field UTC, fixed UTC, bounded `maxCatchUp` + `skipped_count`), `FOR UPDATE SKIP LOCKED`, and unique occurrence keys.

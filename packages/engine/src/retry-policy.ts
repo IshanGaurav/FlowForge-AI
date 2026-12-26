@@ -3,12 +3,19 @@ import type { ExecutionErrorClass } from '@flowforge/contracts';
 export class ExecutionError extends Error {
   readonly errorClass: ExecutionErrorClass;
   readonly code: string;
+  readonly retryAfterMs?: number;
 
-  constructor(errorClass: ExecutionErrorClass, code: string, message: string) {
+  constructor(
+    errorClass: ExecutionErrorClass,
+    code: string,
+    message: string,
+    options?: { retryAfterMs?: number },
+  ) {
     super(message);
     this.name = 'ExecutionError';
     this.errorClass = errorClass;
     this.code = code;
+    this.retryAfterMs = options?.retryAfterMs;
   }
 }
 
@@ -83,6 +90,7 @@ export interface EvaluateRetryDecisionInput {
   readonly attemptCount: number;
   readonly maxAttempts?: number;
   readonly nowMs: number;
+  readonly retryAfterMs?: number;
   readonly policy?: RetryPolicyConfig;
   readonly randomFn?: () => number;
 }
@@ -114,7 +122,12 @@ export function evaluateRetryDecision(input: EvaluateRetryDecisionInput): RetryD
     return { shouldRetry: false, reason: 'ATTEMPT_BUDGET_EXHAUSTED' };
   }
 
-  const delayMs = computeRetryDelayMs(input.attemptCount, policy, input.randomFn);
+  const delayMs =
+    typeof input.retryAfterMs === 'number' &&
+    Number.isFinite(input.retryAfterMs) &&
+    input.retryAfterMs > 0
+      ? Math.max(policy.baseDelayMs, Math.min(policy.maxDelayMs, Math.round(input.retryAfterMs)))
+      : computeRetryDelayMs(input.attemptCount, policy, input.randomFn);
   return {
     shouldRetry: true,
     delayMs,

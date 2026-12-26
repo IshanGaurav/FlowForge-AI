@@ -2,7 +2,7 @@
   "name": "@flowforge/connectors",
   "version": "0.1.0",
   "private": true,
-  "description": "Foundational external connector and effect adapter interfaces (implementation planned for later phase).",
+  "description": "Encrypted credential vault, SSRF-protected HTTP policy, connector registry, GitHub/Slack/HTTP connectors, and external effect reconciliation.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
@@ -13,6 +13,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@flowforge/contracts": "workspace:*"
+    "@flowforge/contracts": "workspace:*",
+    "@flowforge/engine": "workspace:*",
+    "@flowforge/telemetry": "workspace:*",
+    "ipaddr.js": "2.2.0"
   }
 }

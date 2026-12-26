@@ -154,7 +154,7 @@ function ExecutionGraphInner({
       nodesConnectable={false}
       elementsSelectable
       fitView
-      fitViewOptions={{ padding: 0.25 }}
+      fitViewOptions={{ padding: 0.3 }}
     >
       <Background color="#1e293b" gap={24} size={1} />
       <Controls showInteractive={false} />
@@ -163,6 +163,7 @@ function ExecutionGraphInner({
         zoomable
         nodeColor="#334155"
         maskColor="rgba(12, 15, 20, 0.72)"
+        style={{ width: 120, height: 72 }}
         className="hidden sm:block"
       />
     </ReactFlow>
@@ -172,7 +173,7 @@ function ExecutionGraphInner({
 export function ExecutionGraph(props: ExecutionGraphProps) {
   return (
     <div
-      className="relative h-[380px] w-full overflow-hidden rounded-lg border border-[#263042] bg-[#0b0e13]"
+      className="relative h-[420px] w-full overflow-hidden rounded-lg border border-[#263042] bg-[#0b0e13]"
       data-testid="execution-graph"
     >
       <ReactFlowProvider>

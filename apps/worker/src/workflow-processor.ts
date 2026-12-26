@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
+  CredentialMetadataSchema,
   WorkflowNodeJobPayloadSchema,
+  type CredentialType,
   type EdgeRunState,
   type ExecutionErrorClass,
   type NodeRunStatus,
@@ -8,6 +11,16 @@ import {
   type WorkflowNode,
   type WorkflowRunStatus,
 } from '@flowforge/contracts';
+import {
+  computeEffectRequestDigest,
+  computeLogicalEffectKey,
+  createDefaultConnectorRegistry,
+  type ConnectorPolicy,
+  type ConnectorRegistry,
+  type CredentialCipher,
+  type ResolvedCredential,
+  type ValkeyConnectorQuota,
+} from '@flowforge/connectors';
 import {
   appendExecutionEvents,
   getDbNow,
@@ -54,6 +67,7 @@ export type ProcessJobOutcome =
   | { readonly status: 'completed'; readonly nodeId: string; readonly fenceToken: string }
   | { readonly status: 'retried'; readonly nodeId: string; readonly attemptNo: number }
   | { readonly status: 'failed'; readonly nodeId: string; readonly errorCode: string }
+  | { readonly status: 'needs_review'; readonly nodeId: string; readonly errorCode: string }
   | { readonly status: 'cancelled'; readonly nodeId: string }
   | { readonly status: 'deferred'; readonly reason: 'workspace_concurrency_limit' }
   | {
@@ -68,6 +82,10 @@ export interface WorkflowNodeProcessorOptions {
   readonly logger: Logger;
   readonly workerId?: string;
   readonly registry?: NodeExecutorRegistry;
+  readonly connectorRegistry?: ConnectorRegistry;
+  readonly credentialCipher?: CredentialCipher | null;
+  readonly connectorQuota?: ValkeyConnectorQuota | null;
+  readonly connectorPolicy?: ConnectorPolicy;
   readonly leaseDurationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly maxConcurrencyPerWorkspace?: number;
@@ -80,6 +98,19 @@ export interface WorkflowNodeProcessorOptions {
    * commits and before node logic runs (used in crash-recovery & cancel tests).
    */
   readonly onAfterClaim?: (claim: ClaimedNodeSnapshot) => Promise<void>;
+  /**
+   * Test-only synchronization hook fired after an Effect transitions to IN_FLIGHT
+   * and before the external side effect call runs.
+   */
+  readonly onAfterEffectInFlight?: (claim: ClaimedNodeSnapshot, effectId: string) => Promise<void>;
+  /**
+   * Test-only synchronization hook fired immediately after a side-effecting call
+   * succeeds externally and before PostgreSQL commits CONFIRMED.
+   */
+  readonly onAfterEffectSentBeforeCommit?: (
+    claim: ClaimedNodeSnapshot,
+    effectId: string,
+  ) => Promise<void>;
 }
 
 function asPlainObject(value: unknown): Record<string, unknown> {
@@ -119,6 +150,10 @@ export class WorkflowNodeProcessor {
   private readonly logger: Logger;
   readonly workerId: string;
   private readonly registry: NodeExecutorRegistry;
+  private readonly connectorRegistry: ConnectorRegistry;
+  private readonly credentialCipher: CredentialCipher | null;
+  private readonly connectorQuota: ValkeyConnectorQuota | null;
+  private readonly connectorPolicy: ConnectorPolicy;
   readonly leaseDurationMs: number;
   readonly heartbeatIntervalMs: number;
   readonly maxConcurrencyPerWorkspace: number;
@@ -127,12 +162,24 @@ export class WorkflowNodeProcessor {
   private readonly retryPolicy: RetryPolicyConfig;
   private readonly randomFn: () => number;
   private readonly onAfterClaim?: WorkflowNodeProcessorOptions['onAfterClaim'];
+  private readonly onAfterEffectInFlight?: WorkflowNodeProcessorOptions['onAfterEffectInFlight'];
+  private readonly onAfterEffectSentBeforeCommit?: WorkflowNodeProcessorOptions['onAfterEffectSentBeforeCommit'];
 
   constructor(options: WorkflowNodeProcessorOptions) {
     this.prisma = options.prisma;
     this.logger = options.logger;
     this.workerId = options.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.registry = options.registry ?? createDefaultNodeExecutorRegistry();
+    this.connectorRegistry = options.connectorRegistry ?? createDefaultConnectorRegistry();
+    this.credentialCipher = options.credentialCipher ?? null;
+    this.connectorQuota = options.connectorQuota ?? null;
+    this.connectorPolicy = options.connectorPolicy ?? {
+      fixtureModeEnabled: true,
+      allowLiveWrites: false,
+      httpAllowedHosts: [],
+      httpAllowedPorts: [443],
+      requestTimeoutMs: options.defaultNodeTimeoutMs ?? 15_000,
+    };
     this.leaseDurationMs = options.leaseDurationMs ?? 15_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
     this.maxConcurrencyPerWorkspace = options.maxConcurrencyPerWorkspace ?? 2;
@@ -141,6 +188,8 @@ export class WorkflowNodeProcessor {
     this.retryPolicy = options.retryPolicy ?? DEFAULT_RETRY_POLICY;
     this.randomFn = options.randomFn ?? Math.random;
     this.onAfterClaim = options.onAfterClaim;
+    this.onAfterEffectInFlight = options.onAfterEffectInFlight;
+    this.onAfterEffectSentBeforeCommit = options.onAfterEffectSentBeforeCommit;
   }
 
   async processJob(rawPayload: unknown): Promise<ProcessJobOutcome> {
@@ -193,34 +242,65 @@ export class WorkflowNodeProcessor {
 
     let executionResult: NodeResult | undefined;
     let executionError: ExecutionError | undefined;
+    let effectContext: { effectId: string; externalRef?: string } | undefined;
+
+    const connector = this.connectorRegistry.get(claim.node.type);
 
     try {
-      executionResult = await executeNodeWithGuards(
-        this.registry,
-        claim.node,
-        {
-          workspaceId: claim.workspaceId,
-          runId: claim.runId,
-          nodeId: claim.nodeId,
-          nodeType: claim.node.type,
-          attemptNo: claim.attemptNo,
-          fenceToken: claim.fenceToken,
-          signal: abortController.signal,
-          runInput: claim.runInput,
-          predecessorOutputs: claim.predecessorOutputs,
-          allNodeOutputs: claim.allNodeOutputs,
-          activePredecessorIds: claim.activePredecessorIds,
-        },
-        { defaultTimeoutMs: this.defaultNodeTimeoutMs },
-      );
+      if (connector) {
+        const connectorRun = await this.executeConnectorNode(
+          claim,
+          connector,
+          abortController.signal,
+        );
+        executionResult = connectorRun.result;
+        effectContext = connectorRun.effectContext;
+      } else {
+        executionResult = await executeNodeWithGuards(
+          this.registry,
+          claim.node,
+          {
+            workspaceId: claim.workspaceId,
+            runId: claim.runId,
+            nodeId: claim.nodeId,
+            nodeType: claim.node.type,
+            attemptNo: claim.attemptNo,
+            fenceToken: claim.fenceToken,
+            signal: abortController.signal,
+            runInput: claim.runInput,
+            predecessorOutputs: claim.predecessorOutputs,
+            allNodeOutputs: claim.allNodeOutputs,
+            activePredecessorIds: claim.activePredecessorIds,
+          },
+          { defaultTimeoutMs: this.defaultNodeTimeoutMs },
+        );
+      }
     } catch (error) {
-      executionError = leaseLostDuringExecution
-        ? new ExecutionError(
-            'LEASE_LOST',
-            'WORKER_LEASE_LOST',
-            'Worker lost lease ownership or run was cancelled during execution.',
-          )
-        : classifyExecutionError(error);
+      if (
+        error &&
+        typeof error === 'object' &&
+        '__effectId' in error &&
+        typeof (error as { __effectId?: unknown }).__effectId === 'string'
+      ) {
+        const wrapped = error as { __effectId: string; __inner?: unknown };
+        effectContext = { effectId: wrapped.__effectId };
+        const inner = wrapped.__inner;
+        executionError = leaseLostDuringExecution
+          ? new ExecutionError(
+              'LEASE_LOST',
+              'WORKER_LEASE_LOST',
+              'Worker lost lease ownership or run was cancelled during execution.',
+            )
+          : classifyExecutionError(inner);
+      } else {
+        executionError = leaseLostDuringExecution
+          ? new ExecutionError(
+              'LEASE_LOST',
+              'WORKER_LEASE_LOST',
+              'Worker lost lease ownership or run was cancelled during execution.',
+            )
+          : classifyExecutionError(error);
+      }
     } finally {
       clearInterval(heartbeatTimer);
     }
@@ -237,7 +317,355 @@ export class WorkflowNodeProcessor {
       maxAttempts: claim.maxAttempts,
       result: executionResult,
       error: executionError,
+      effectContext,
     });
+  }
+
+  private async resolveCredentialForNode(
+    claim: ClaimedNodeSnapshot,
+    cfg: Record<string, unknown>,
+  ): Promise<ResolvedCredential | undefined> {
+    const credRef =
+      typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+        ? cfg.credentialRef.trim()
+        : null;
+    if (!credRef) {
+      return undefined;
+    }
+
+    const row = await this.prisma.credential.findFirst({
+      where: { id: credRef, workspaceId: claim.workspaceId },
+    });
+    if (!row) {
+      throw new ExecutionError(
+        'PERMANENT',
+        'CREDENTIAL_NOT_FOUND',
+        `Credential "${credRef}" was not found in this workspace.`,
+      );
+    }
+    if (row.revokedAt !== null) {
+      throw new ExecutionError(
+        'PERMANENT',
+        'CREDENTIAL_REVOKED',
+        `Credential "${row.label}" has been revoked and cannot be used.`,
+      );
+    }
+    const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[claim.node.type];
+    if (allowedTypes && !allowedTypes.includes(row.type as CredentialType)) {
+      throw new ExecutionError(
+        'PERMANENT',
+        'CREDENTIAL_TYPE_MISMATCH',
+        `Credential type ${row.type} is incompatible with node type ${claim.node.type}.`,
+      );
+    }
+    if (!this.credentialCipher) {
+      throw new ExecutionError(
+        'DEPENDENCY_UNAVAILABLE',
+        'VAULT_NOT_CONFIGURED',
+        'Credential encryption vault is not configured on this worker.',
+      );
+    }
+
+    let secret: Record<string, unknown>;
+    try {
+      secret = this.credentialCipher.decryptSecret(
+        {
+          ciphertext: Buffer.from(row.ciphertext),
+          nonce: Buffer.from(row.nonce),
+          authTag: Buffer.from(row.authTag),
+          keyVersion: row.keyVersion,
+        },
+        { workspaceId: claim.workspaceId, credentialId: row.id, type: row.type },
+      );
+    } catch {
+      throw new ExecutionError(
+        'PERMANENT',
+        'CREDENTIAL_DECRYPT_FAILED',
+        'Failed to decrypt credential envelope.',
+      );
+    }
+
+    const metaParsed = CredentialMetadataSchema.safeParse(row.metadata ?? {});
+    return {
+      id: row.id,
+      workspaceId: claim.workspaceId,
+      type: row.type,
+      label: row.label,
+      isFixture: row.isFixture,
+      metadata: metaParsed.success ? metaParsed.data : {},
+      secret,
+    };
+  }
+
+  private async executeConnectorNode(
+    claim: ClaimedNodeSnapshot,
+    connector: NonNullable<ReturnType<ConnectorRegistry['get']>>,
+    signal: AbortSignal,
+  ): Promise<{
+    result: NodeResult;
+    effectContext?: { effectId: string; externalRef?: string };
+  }> {
+    const cfg = asPlainObject(claim.node.config);
+    const credential = await this.resolveCredentialForNode(claim, cfg);
+    const transportMode = credential?.isFixture ? 'fixture' : 'live';
+    const sideEffecting = connector.isSideEffecting(cfg);
+
+    if (transportMode === 'fixture' && !this.connectorPolicy.fixtureModeEnabled) {
+      throw new ExecutionError(
+        'PERMANENT',
+        'FIXTURE_MODE_DISABLED',
+        'Connector fixture mode is disabled on this worker.',
+      );
+    }
+
+    if (sideEffecting && transportMode === 'live' && !this.connectorPolicy.allowLiveWrites) {
+      throw new ExecutionError(
+        'PERMANENT',
+        'LIVE_WRITE_APPROVAL_REQUIRED',
+        `Node "${claim.nodeId}" (${claim.node.type}) would perform a live external write, which is gated until Phase 8 approval workflows.`,
+      );
+    }
+
+    if (this.connectorQuota) {
+      await this.connectorQuota.consumeOrThrow(claim.workspaceId, connector.connectorKind);
+    }
+
+    const prev =
+      claim.activePredecessorIds.length === 1
+        ? (claim.predecessorOutputs[claim.activePredecessorIds[0]!] ?? {})
+        : {};
+    const refContext = {
+      input: claim.runInput,
+      prev,
+      nodes: claim.allNodeOutputs,
+    };
+
+    const action = connector.getActionName(cfg);
+    const logicalEffectKey = computeLogicalEffectKey({
+      runId: claim.runId,
+      nodeRunId: claim.nodeRunId,
+      action,
+    });
+
+    const nodeTimeoutMs =
+      typeof cfg.timeoutMs === 'number' && cfg.timeoutMs > 0
+        ? Math.min(cfg.timeoutMs, 60_000)
+        : this.connectorPolicy.requestTimeoutMs;
+    const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(nodeTimeoutMs)]);
+
+    if (!sideEffecting) {
+      const output = await connector.execute(cfg, {
+        workspaceId: claim.workspaceId,
+        runId: claim.runId,
+        nodeId: claim.nodeId,
+        logicalEffectKey,
+        credential,
+        transportMode,
+        policy: { ...this.connectorPolicy, requestTimeoutMs: nodeTimeoutMs },
+        signal: combinedSignal,
+        refContext,
+      });
+      return { result: { output: output.output, activePorts: ['default'] } };
+    }
+
+    // 3-Phase External Effect Protocol for side-effecting connectors:
+    // Phase 1: Atomically record INTENT_RECORDED -> IN_FLIGHT under workflow_runs lock.
+    const requestDigest = computeEffectRequestDigest({
+      connectorKind: connector.connectorKind,
+      action,
+      target: cfg,
+    });
+
+    const prep = await this.prisma.$transaction(async (tx) => {
+      const locked = await lockWorkflowRunForUpdate(tx, claim.workspaceId, claim.runId);
+      if (!locked) {
+        throw new ExecutionError(
+          'LEASE_LOST',
+          'RUN_LOCK_FAILED',
+          'Workflow run not found while recording effect intent.',
+        );
+      }
+
+      const now = await getDbNow(tx);
+      const run = await tx.workflowRun.findUnique({
+        where: { id: claim.runId },
+        select: { status: true, stopReason: true },
+      });
+      const nodeRun = await tx.nodeRun.findUnique({ where: { id: claim.nodeRunId } });
+      const leaseCheck = await tx.$queryRaw<Array<{ lease_valid: boolean }>>`
+        SELECT ("lease_until" IS NOT NULL AND "lease_until" > NOW()) AS "lease_valid"
+        FROM "node_runs"
+        WHERE "id" = ${claim.nodeRunId}::uuid
+      `;
+      const leaseValid = leaseCheck[0]?.lease_valid === true;
+
+      if (
+        !run ||
+        !nodeRun ||
+        nodeRun.status !== 'RUNNING' ||
+        nodeRun.leaseOwner !== this.workerId ||
+        nodeRun.fenceToken !== claim.fenceToken ||
+        !leaseValid ||
+        run.status === 'CANCEL_REQUESTED' ||
+        run.stopReason !== null
+      ) {
+        throw new ExecutionError(
+          'LEASE_LOST',
+          'LEASE_LOST_BEFORE_EFFECT_SEND',
+          'Worker lost lease or run was cancelled before dispatching external effect.',
+        );
+      }
+
+      const existing = await tx.effect.findUnique({
+        where: {
+          workspaceId_logicalEffectKey: {
+            workspaceId: claim.workspaceId,
+            logicalEffectKey,
+          },
+        },
+      });
+
+      if (existing) {
+        if (existing.requestDigest !== requestDigest) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'EFFECT_REQUEST_DIGEST_CONFLICT',
+            'Logical effect key already recorded with a different request payload.',
+          );
+        }
+        if (existing.status === 'CONFIRMED') {
+          return {
+            kind: 'already_confirmed' as const,
+            effectId: existing.id,
+            externalRef: existing.externalRef ?? undefined,
+            output: asPlainObject(existing.outcome),
+          };
+        }
+        if (existing.status === 'NEEDS_REVIEW' || existing.status === 'IN_FLIGHT') {
+          throw new ExecutionError(
+            'UNKNOWN_UNSAFE',
+            'EFFECT_ALREADY_IN_FLIGHT_OR_REVIEW',
+            `Effect "${logicalEffectKey}" is already ${existing.status}; refusing blind resend.`,
+          );
+        }
+
+        const updated = await tx.effect.update({
+          where: { id: existing.id },
+          data: {
+            status: 'IN_FLIGHT',
+            sentAt: now,
+            errorCode: null,
+            errorMessage: null,
+          },
+        });
+        await appendExecutionEvents(tx, claim.workspaceId, claim.runId, [
+          {
+            type: 'effect.in_flight',
+            payload: {
+              effectId: updated.id,
+              nodeId: claim.nodeId,
+              logicalEffectKey,
+              connectorKind: connector.connectorKind,
+              action,
+              transportMode,
+              retry: true,
+            },
+          },
+        ]);
+        return { kind: 'proceed' as const, effectId: updated.id };
+      }
+
+      const created = await tx.effect.create({
+        data: {
+          workspaceId: claim.workspaceId,
+          runId: claim.runId,
+          nodeRunId: claim.nodeRunId,
+          logicalEffectKey,
+          connectorKind: connector.connectorKind,
+          action,
+          transportMode,
+          requestDigest,
+          status: 'INTENT_RECORDED',
+          sanitizedMeta: {
+            nodeId: claim.nodeId,
+            credentialId: credential?.id ?? null,
+            credentialLabel: credential?.label ?? null,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.effect.update({
+        where: { id: created.id },
+        data: { status: 'IN_FLIGHT', sentAt: now },
+      });
+
+      await appendExecutionEvents(tx, claim.workspaceId, claim.runId, [
+        {
+          type: 'effect.intent_recorded',
+          payload: {
+            effectId: created.id,
+            nodeId: claim.nodeId,
+            logicalEffectKey,
+            connectorKind: connector.connectorKind,
+            action,
+            transportMode,
+          },
+        },
+        {
+          type: 'effect.in_flight',
+          payload: {
+            effectId: created.id,
+            nodeId: claim.nodeId,
+            logicalEffectKey,
+            connectorKind: connector.connectorKind,
+            action,
+            transportMode,
+          },
+        },
+      ]);
+
+      return { kind: 'proceed' as const, effectId: created.id };
+    });
+
+    if (prep.kind === 'already_confirmed') {
+      return {
+        result: { output: prep.output, activePorts: ['default'] },
+        effectContext: { effectId: prep.effectId, externalRef: prep.externalRef },
+      };
+    }
+
+    if (this.onAfterEffectInFlight) {
+      await this.onAfterEffectInFlight(claim, prep.effectId);
+    }
+
+    // Phase 2: External side-effect call executes strictly OUTSIDE any DB transaction.
+    let output;
+    try {
+      output = await connector.execute(cfg, {
+        workspaceId: claim.workspaceId,
+        runId: claim.runId,
+        nodeId: claim.nodeId,
+        logicalEffectKey,
+        credential,
+        transportMode,
+        policy: { ...this.connectorPolicy, requestTimeoutMs: nodeTimeoutMs },
+        signal: combinedSignal,
+        refContext,
+      });
+    } catch (inner) {
+      const wrapped = { __effectId: prep.effectId, __inner: inner };
+      throw wrapped;
+    }
+
+    if (this.onAfterEffectSentBeforeCommit) {
+      await this.onAfterEffectSentBeforeCommit(claim, prep.effectId);
+    }
+
+    // Phase 3: Fenced commit transitions Effect -> CONFIRMED atomically with NodeRun -> SUCCEEDED.
+    return {
+      result: { output: output.output, activePorts: ['default'] },
+      effectContext: { effectId: prep.effectId, externalRef: output.externalRef },
+    };
   }
 
   private async claimReadyNode(payload: {
@@ -542,7 +970,7 @@ export class WorkflowNodeProcessor {
         AND n."fence_token" = ${claim.fenceToken}
         AND n."lease_owner" = ${this.workerId}
         AND n."lease_until" > NOW()
-        AND r."status" NOT IN ('CANCEL_REQUESTED'::"WorkflowRunStatus", 'CANCELLED'::"WorkflowRunStatus", 'FAILED'::"WorkflowRunStatus", 'SUCCEEDED'::"WorkflowRunStatus")
+        AND r."status" NOT IN ('CANCEL_REQUESTED'::"WorkflowRunStatus", 'CANCELLED'::"WorkflowRunStatus", 'FAILED'::"WorkflowRunStatus", 'SUCCEEDED'::"WorkflowRunStatus", 'NEEDS_REVIEW'::"WorkflowRunStatus")
     `;
     return updated === 1;
   }
@@ -563,6 +991,7 @@ export class WorkflowNodeProcessor {
     maxAttempts: number;
     result?: NodeResult;
     error?: ExecutionError;
+    effectContext?: { effectId: string; externalRef?: string };
   }): Promise<ProcessJobOutcome> {
     return this.prisma.$transaction(async (tx) => {
       const locked = await lockWorkflowRunForUpdate(tx, input.workspaceId, input.runId);
@@ -647,8 +1076,221 @@ export class WorkflowNodeProcessor {
 
       const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
 
-      // Cancellation always wins over late success/failure once requested.
+      // Cancellation handling: NEVER mask an unresolved or already-confirmed external effect.
       if (run.status === 'CANCEL_REQUESTED' || run.stopReason === 'USER_CANCELLED') {
+        if (input.effectContext) {
+          if (input.result && !input.error) {
+            // External mutation succeeded before cancellation finished; record CONFIRMED truthfully.
+            await tx.effect.updateMany({
+              where: {
+                id: input.effectContext.effectId,
+                workspaceId: input.workspaceId,
+                runId: run.id,
+              },
+              data: {
+                status: 'CONFIRMED',
+                externalRef: input.effectContext.externalRef ?? null,
+                outcome: input.result.output as Prisma.InputJsonValue,
+                resolvedAt: now,
+                errorCode: null,
+                errorMessage: null,
+              },
+            });
+            await tx.nodeAttempt.updateMany({
+              where: { nodeRunId: nodeRun.id, fenceToken: input.fenceToken },
+              data: { status: 'SUCCEEDED', completedAt: now },
+            });
+            await tx.nodeRun.update({
+              where: { id: nodeRun.id },
+              data: {
+                status: 'SUCCEEDED',
+                output: input.result.output as Prisma.InputJsonValue,
+                leaseOwner: null,
+                leaseUntil: null,
+                errorClass: null,
+                errorCode: null,
+                errorMessage: null,
+                completedAt: now,
+              },
+            });
+            events.push(
+              {
+                type: 'effect.confirmed',
+                payload: {
+                  effectId: input.effectContext.effectId,
+                  nodeId: nodeRun.nodeId,
+                  externalRef: input.effectContext.externalRef ?? null,
+                  duringCancellation: true,
+                },
+              },
+              {
+                type: 'node.succeeded',
+                payload: {
+                  nodeId: nodeRun.nodeId,
+                  nodeRunId: nodeRun.id,
+                  attemptNo: input.attemptNo,
+                  fenceToken: input.fenceToken.toString(),
+                  duringCancellation: true,
+                },
+              },
+            );
+            const allNodesAfter = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { status: true },
+            });
+            const finalStatusAfter = evaluateWorkflowRunFinalStatus({
+              currentRunStatus: run.status as WorkflowRunStatus,
+              stopReason: run.stopReason,
+              nodeStatuses: allNodesAfter.map((n) => n.status),
+            });
+            if (finalStatusAfter) {
+              await tx.workflowRun.update({
+                where: { id: run.id },
+                data: { status: finalStatusAfter, completedAt: now },
+              });
+              events.push({
+                type: `run.${finalStatusAfter.toLowerCase()}`,
+                payload: { reason: run.stopReason },
+              });
+            }
+            await appendExecutionEvents(tx, input.workspaceId, run.id, events);
+            return {
+              status: 'completed',
+              nodeId: nodeRun.nodeId,
+              fenceToken: input.fenceToken.toString(),
+            };
+          }
+
+          const cancelErr =
+            input.error ??
+            new ExecutionError(
+              'UNKNOWN_UNSAFE',
+              'EFFECT_INTERRUPTED_BY_CANCELLATION',
+              'External effect was interrupted during cancellation; outcome is uncertain.',
+            );
+          const cleanPreSend =
+            cancelErr.errorClass === 'PERMANENT' ||
+            cancelErr.errorClass === 'TRANSIENT' ||
+            cancelErr.errorClass === 'DEPENDENCY_UNAVAILABLE';
+          const sanitizedCancelMsg = sanitizeErrorMessage(cancelErr.message);
+
+          if (!cleanPreSend) {
+            await tx.effect.updateMany({
+              where: {
+                id: input.effectContext.effectId,
+                workspaceId: input.workspaceId,
+                runId: run.id,
+              },
+              data: {
+                status: 'NEEDS_REVIEW',
+                errorCode: cancelErr.code.slice(0, 64),
+                errorMessage: sanitizedCancelMsg,
+              },
+            });
+            await tx.nodeAttempt.updateMany({
+              where: { nodeRunId: nodeRun.id, fenceToken: input.fenceToken },
+              data: {
+                status: cancelErr.errorClass === 'TIMEOUT' ? 'TIMED_OUT' : 'CANCELLED',
+                errorClass: cancelErr.errorClass as ExecutionErrorClass,
+                errorCode: cancelErr.code.slice(0, 64),
+                errorMessage: sanitizedCancelMsg,
+                completedAt: now,
+              },
+            });
+            await tx.nodeRun.update({
+              where: { id: nodeRun.id },
+              data: {
+                status: 'NEEDS_REVIEW',
+                leaseOwner: null,
+                leaseUntil: null,
+                nextAttemptAt: null,
+                errorClass: 'UNKNOWN_UNSAFE',
+                errorCode: cancelErr.code.slice(0, 64),
+                errorMessage: sanitizedCancelMsg,
+                completedAt: now,
+              },
+            });
+            const stopReason = 'EFFECT_NEEDS_REVIEW';
+            await tx.workflowRun.update({
+              where: { id: run.id },
+              data: {
+                stopReason,
+                errorCode: cancelErr.code.slice(0, 64),
+                errorMessage: sanitizedCancelMsg,
+              },
+            });
+            const siblings = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { nodeId: true, status: true },
+            });
+            const toCancel = planFailureStop(
+              siblings.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
+            );
+            if (toCancel.length > 0) {
+              await tx.nodeRun.updateMany({
+                where: { runId: run.id, nodeId: { in: toCancel } },
+                data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
+              });
+            }
+            events.push(
+              {
+                type: 'effect.needs_review',
+                payload: {
+                  effectId: input.effectContext.effectId,
+                  nodeId: nodeRun.nodeId,
+                  errorClass: cancelErr.errorClass,
+                  errorCode: cancelErr.code,
+                  duringCancellation: true,
+                },
+              },
+              {
+                type: 'node.needs_review',
+                payload: {
+                  nodeId: nodeRun.nodeId,
+                  nodeRunId: nodeRun.id,
+                  errorCode: cancelErr.code,
+                  cancelledNodeIds: toCancel,
+                },
+              },
+            );
+            const allNodesAfter = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { status: true },
+            });
+            const finalStatusAfter = evaluateWorkflowRunFinalStatus({
+              currentRunStatus: run.status as WorkflowRunStatus,
+              stopReason,
+              nodeStatuses: allNodesAfter.map((n) => n.status),
+            });
+            if (finalStatusAfter) {
+              await tx.workflowRun.update({
+                where: { id: run.id },
+                data: { status: finalStatusAfter, completedAt: now },
+              });
+              events.push({
+                type: `run.${finalStatusAfter.toLowerCase()}`,
+                payload: { reason: stopReason, errorCode: cancelErr.code },
+              });
+            }
+            await appendExecutionEvents(tx, input.workspaceId, run.id, events);
+            return { status: 'needs_review', nodeId: nodeRun.nodeId, errorCode: cancelErr.code };
+          }
+
+          await tx.effect.updateMany({
+            where: {
+              id: input.effectContext.effectId,
+              workspaceId: input.workspaceId,
+              runId: run.id,
+            },
+            data: {
+              status: 'DEFINITELY_FAILED',
+              errorCode: cancelErr.code.slice(0, 64),
+              errorMessage: sanitizedCancelMsg,
+              resolvedAt: now,
+            },
+          });
+        }
+
         await tx.nodeAttempt.updateMany({
           where: { nodeRunId: nodeRun.id, fenceToken: input.fenceToken },
           data: {
@@ -704,6 +1346,32 @@ export class WorkflowNodeProcessor {
       }
 
       if (input.result && !input.error) {
+        if (input.effectContext) {
+          await tx.effect.updateMany({
+            where: {
+              id: input.effectContext.effectId,
+              workspaceId: input.workspaceId,
+              runId: run.id,
+            },
+            data: {
+              status: 'CONFIRMED',
+              externalRef: input.effectContext.externalRef ?? null,
+              outcome: input.result.output as Prisma.InputJsonValue,
+              resolvedAt: now,
+              errorCode: null,
+              errorMessage: null,
+            },
+          });
+          events.push({
+            type: 'effect.confirmed',
+            payload: {
+              effectId: input.effectContext.effectId,
+              nodeId: nodeRun.nodeId,
+              externalRef: input.effectContext.externalRef ?? null,
+            },
+          });
+        }
+
         await tx.nodeAttempt.updateMany({
           where: { nodeRunId: nodeRun.id, fenceToken: input.fenceToken },
           data: {
@@ -883,11 +1551,131 @@ export class WorkflowNodeProcessor {
         },
       });
 
+      // Side-effecting failure handling:
+      // - UNKNOWN_UNSAFE or TIMEOUT -> NEEDS_REVIEW (never blindly retry, never mask as CANCELLED).
+      // - Clean failure (PERMANENT/TRANSIENT before delivery) -> DEFINITELY_FAILED.
+      // - LEASE_LOST -> leave Effect IN_FLIGHT for scheduler read-only reconciliation.
+      if (input.effectContext) {
+        const ambiguousEffect = err.errorClass === 'UNKNOWN_UNSAFE' || err.errorClass === 'TIMEOUT';
+        if (ambiguousEffect) {
+          await tx.effect.updateMany({
+            where: {
+              id: input.effectContext.effectId,
+              workspaceId: input.workspaceId,
+              runId: run.id,
+            },
+            data: {
+              status: 'NEEDS_REVIEW',
+              errorCode: err.code.slice(0, 64),
+              errorMessage: sanitizedMsg,
+            },
+          });
+          await tx.nodeRun.update({
+            where: { id: nodeRun.id },
+            data: {
+              status: 'NEEDS_REVIEW',
+              leaseOwner: null,
+              leaseUntil: null,
+              nextAttemptAt: null,
+              errorClass: err.errorClass as ExecutionErrorClass,
+              errorCode: err.code.slice(0, 64),
+              errorMessage: sanitizedMsg,
+              completedAt: now,
+            },
+          });
+
+          const stopReason = 'EFFECT_NEEDS_REVIEW';
+          await tx.workflowRun.update({
+            where: { id: run.id },
+            data: {
+              stopReason,
+              errorCode: err.code.slice(0, 64),
+              errorMessage: sanitizedMsg,
+            },
+          });
+
+          const siblingNodes = await tx.nodeRun.findMany({
+            where: { runId: run.id },
+            select: { nodeId: true, status: true },
+          });
+          const toCancel = planFailureStop(
+            siblingNodes.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
+          );
+          if (toCancel.length > 0) {
+            await tx.nodeRun.updateMany({
+              where: { runId: run.id, nodeId: { in: toCancel } },
+              data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
+            });
+          }
+
+          events.push(
+            {
+              type: 'effect.needs_review',
+              payload: {
+                effectId: input.effectContext.effectId,
+                nodeId: nodeRun.nodeId,
+                errorClass: err.errorClass,
+                errorCode: err.code,
+              },
+            },
+            {
+              type: 'node.needs_review',
+              payload: {
+                nodeId: nodeRun.nodeId,
+                nodeRunId: nodeRun.id,
+                errorCode: err.code,
+                cancelledNodeIds: toCancel,
+              },
+            },
+          );
+
+          const finalNodes = await tx.nodeRun.findMany({
+            where: { runId: run.id },
+            select: { status: true },
+          });
+          const finalStatus = evaluateWorkflowRunFinalStatus({
+            currentRunStatus: run.status as WorkflowRunStatus,
+            stopReason,
+            nodeStatuses: finalNodes.map((n) => n.status),
+          });
+          if (finalStatus) {
+            await tx.workflowRun.update({
+              where: { id: run.id },
+              data: { status: finalStatus, completedAt: now },
+            });
+            events.push({
+              type: `run.${finalStatus.toLowerCase()}`,
+              payload: { reason: stopReason, errorCode: err.code },
+            });
+          }
+
+          await appendExecutionEvents(tx, input.workspaceId, run.id, events);
+          return { status: 'needs_review', nodeId: nodeRun.nodeId, errorCode: err.code };
+        }
+
+        if (err.errorClass !== 'LEASE_LOST') {
+          await tx.effect.updateMany({
+            where: {
+              id: input.effectContext.effectId,
+              workspaceId: input.workspaceId,
+              runId: run.id,
+            },
+            data: {
+              status: 'DEFINITELY_FAILED',
+              errorCode: err.code.slice(0, 64),
+              errorMessage: sanitizedMsg,
+              resolvedAt: now,
+            },
+          });
+        }
+      }
+
       const decision = evaluateRetryDecision({
         errorClass: err.errorClass,
         attemptCount: nodeRun.attemptCount,
         maxAttempts: input.maxAttempts,
         nowMs: now.getTime(),
+        retryAfterMs: err.retryAfterMs,
         policy: this.retryPolicy,
         randomFn: this.randomFn,
       });

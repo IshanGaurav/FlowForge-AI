@@ -1,8 +1,14 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Copy, Info, Plus, Trash2 } from 'lucide-react';
-import { NODE_REGISTRY_SPEC, type GraphValidationError } from '@flowforge/contracts';
+import {
+  COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
+  NODE_REGISTRY_SPEC,
+  type CredentialReference,
+  type GraphValidationError,
+} from '@flowforge/contracts';
+import { apiCredentials } from '@/lib/api-client';
 import type { FlowCanvasNode } from '@/lib/workflow-canvas-adapter';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -10,6 +16,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
 interface NodeInspectorProps {
+  workspaceId?: string | null;
   node: FlowCanvasNode | null;
   errors: readonly GraphValidationError[];
   readOnly: boolean;
@@ -41,6 +48,7 @@ function coercePrimitive(kind: PrimitiveKind, raw: string): string | number | bo
 }
 
 export function NodeInspector({
+  workspaceId,
   node,
   errors,
   readOnly,
@@ -49,6 +57,26 @@ export function NodeInspector({
   onDeleteNode,
 }: NodeInspectorProps) {
   const [newTransformKey, setNewTransformKey] = useState('');
+  const [credRefs, setCredRefs] = useState<CredentialReference[]>([]);
+
+  useEffect(() => {
+    if (!workspaceId) {
+      setCredRefs([]);
+      return;
+    }
+    let cancelled = false;
+    void apiCredentials
+      .listReferences(workspaceId)
+      .then((res) => {
+        if (!cancelled) setCredRefs(res.references);
+      })
+      .catch(() => {
+        if (!cancelled) setCredRefs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId]);
 
   if (!node) {
     return (
@@ -73,6 +101,39 @@ export function NodeInspector({
       next[key] = value;
     }
     onUpdateNode(node.id, { config: next });
+  };
+
+  const renderCredentialSelect = (nodeType: string, labelText = 'Credential Reference') => {
+    const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[nodeType] ?? [];
+    const compatible = credRefs.filter(
+      (c) => c.revokedAt === null && allowedTypes.includes(c.type),
+    );
+    const currentVal = typeof cfg.credentialRef === 'string' ? cfg.credentialRef : '';
+    return (
+      <div className="space-y-1">
+        <Label htmlFor={`cred-ref-${node.id}`}>{labelText}</Label>
+        <select
+          id={`cred-ref-${node.id}`}
+          disabled={readOnly}
+          value={currentVal}
+          onChange={(e) => setConfigField('credentialRef', e.target.value)}
+          className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+        >
+          <option value="">None selected</option>
+          {compatible.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.label} ({c.type}
+              {c.isFixture ? ' · fixture' : ' · live'})
+            </option>
+          ))}
+        </select>
+        {compatible.length === 0 && (
+          <p className="text-[10px] text-[#64748b]">
+            Add a compatible credential on the Credentials page (never paste raw secrets here).
+          </p>
+        )}
+      </div>
+    );
   };
 
   const renderTransformEditor = () => {
@@ -355,17 +416,7 @@ export function NodeInspector({
                 <option value="github">github</option>
               </select>
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="wh-cred">Credential Ref (never raw secret)</Label>
-              <Input
-                id="wh-cred"
-                disabled={readOnly}
-                value={String(cfg.credentialRef ?? '')}
-                onChange={(e) => setConfigField('credentialRef', e.target.value)}
-                placeholder="cred_github_webhook"
-                className="h-8 text-xs font-mono-tech"
-              />
-            </div>
+            {renderCredentialSelect('webhookTrigger', 'Webhook Signing Credential')}
           </div>
         );
       case 'scheduleTrigger':
@@ -433,13 +484,51 @@ export function NodeInspector({
               className="h-8 text-xs font-mono-tech"
             />
             <Input
-              aria-label="Credential reference"
+              aria-label="Issue number"
               disabled={readOnly}
-              value={String(cfg.credentialRef ?? '')}
-              onChange={(e) => setConfigField('credentialRef', e.target.value)}
-              placeholder="credentialRef (no raw tokens)"
+              type="number"
+              min={1}
+              value={cfg.issueNumber !== undefined ? String(cfg.issueNumber) : ''}
+              onChange={(e) =>
+                setConfigField(
+                  'issueNumber',
+                  e.target.value === '' ? undefined : Number(e.target.value),
+                )
+              }
+              placeholder="Issue # (if required)"
               className="h-8 text-xs font-mono-tech"
             />
+            {node.data.nodeType === 'githubAction' &&
+              (cfg.operation ?? 'addComment') === 'addComment' && (
+                <textarea
+                  aria-label="Comment body template"
+                  disabled={readOnly}
+                  rows={3}
+                  value={String(cfg.commentBody ?? '')}
+                  onChange={(e) => setConfigField('commentBody', e.target.value)}
+                  placeholder="Comment body template (supports {{$input.*}})"
+                  className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+                />
+              )}
+            {node.data.nodeType === 'githubAction' && cfg.operation === 'addLabels' && (
+              <Input
+                aria-label="Labels (comma-separated)"
+                disabled={readOnly}
+                value={Array.isArray(cfg.labels) ? cfg.labels.join(', ') : ''}
+                onChange={(e) =>
+                  setConfigField(
+                    'labels',
+                    e.target.value
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  )
+                }
+                placeholder="triage, needs-review"
+                className="h-8 text-xs font-mono-tech"
+              />
+            )}
+            {renderCredentialSelect(node.data.nodeType)}
           </div>
         );
       case 'httpRequest':
@@ -466,14 +555,7 @@ export function NodeInspector({
               placeholder="https://api.example.com/..."
               className="h-8 text-xs font-mono-tech"
             />
-            <Input
-              aria-label="Credential reference"
-              disabled={readOnly}
-              value={String(cfg.credentialRef ?? '')}
-              onChange={(e) => setConfigField('credentialRef', e.target.value)}
-              placeholder="credentialRef (no raw keys)"
-              className="h-8 text-xs font-mono-tech"
-            />
+            {renderCredentialSelect('httpRequest')}
           </div>
         );
       case 'slackNotify':
@@ -493,17 +575,10 @@ export function NodeInspector({
               value={String(cfg.messageTemplate ?? '')}
               onChange={(e) => setConfigField('messageTemplate', e.target.value)}
               rows={3}
-              placeholder="Message template..."
+              placeholder="Message template (supports {{$input.*}})"
               className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
             />
-            <Input
-              aria-label="Credential reference"
-              disabled={readOnly}
-              value={String(cfg.credentialRef ?? '')}
-              onChange={(e) => setConfigField('credentialRef', e.target.value)}
-              placeholder="credentialRef (no raw tokens)"
-              className="h-8 text-xs font-mono-tech"
-            />
+            {renderCredentialSelect('slackNotify')}
           </div>
         );
       case 'aiAgent':

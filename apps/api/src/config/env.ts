@@ -75,6 +75,20 @@ export const ApiEnvSchema = z
     SSE_MAX_CONCURRENT_PER_USER: z.coerce.number().int().min(1).max(50).default(5),
     SSE_MAX_CONCURRENT_GLOBAL: z.coerce.number().int().min(1).max(1000).default(100),
     SSE_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),
+    CREDENTIAL_ENCRYPTION_KEY_VERSION: z.string().trim().min(1).max(32).default('v1'),
+    CREDENTIAL_ENCRYPTION_KEYS: z.string().trim().default(''),
+    CONNECTOR_FIXTURE_MODE_ENABLED: BooleanStringSchema.default(true),
+    CONNECTOR_LIVE_WRITES_ENABLED: BooleanStringSchema.default(false),
+    HTTP_CONNECTOR_ALLOWED_HOSTS: z.string().trim().default(''),
+    HTTP_CONNECTOR_ALLOWED_PORTS: z.string().trim().default('443'),
+    CONNECTOR_MAX_REQUESTS_PER_WORKSPACE_PER_MIN: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(10000)
+      .default(60),
+    CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN: z.coerce.number().int().min(1).max(100000).default(300),
+    WEBHOOK_RATE_LIMIT_MAX_PER_MIN: z.coerce.number().int().min(1).max(10000).default(60),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
@@ -82,6 +96,13 @@ export const ApiEnvSchema = z
         code: 'custom',
         path: ['SESSION_COOKIE_SECURE'],
         message: 'SESSION_COOKIE_SECURE must be true in production',
+      });
+    }
+    if (data.NODE_ENV === 'production' && data.CREDENTIAL_ENCRYPTION_KEYS.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CREDENTIAL_ENCRYPTION_KEYS'],
+        message: 'CREDENTIAL_ENCRYPTION_KEYS is required in production',
       });
     }
   });
@@ -114,6 +135,28 @@ export interface ApiConfig {
   readonly sseMaxConcurrentPerUser: number;
   readonly sseMaxConcurrentGlobal: number;
   readonly sseBatchSize: number;
+  readonly credentialEncryptionKeyVersion: string;
+  readonly credentialEncryptionKeys: string;
+  readonly connectorFixtureModeEnabled: boolean;
+  readonly connectorLiveWritesEnabled: boolean;
+  readonly httpConnectorAllowedHosts: readonly string[];
+  readonly httpConnectorAllowedPorts: readonly number[];
+  readonly connectorMaxRequestsPerWorkspacePerMin: number;
+  readonly connectorMaxRequestsGlobalPerMin: number;
+  readonly webhookRateLimitMaxPerMin: number;
+}
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parsePortList(raw: string): number[] {
+  return parseCsvList(raw)
+    .map((item) => Number(item))
+    .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65535);
 }
 
 export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.env): ApiConfig {
@@ -146,5 +189,14 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     sseMaxConcurrentPerUser: parsed.SSE_MAX_CONCURRENT_PER_USER,
     sseMaxConcurrentGlobal: parsed.SSE_MAX_CONCURRENT_GLOBAL,
     sseBatchSize: parsed.SSE_BATCH_SIZE,
+    credentialEncryptionKeyVersion: parsed.CREDENTIAL_ENCRYPTION_KEY_VERSION,
+    credentialEncryptionKeys: parsed.CREDENTIAL_ENCRYPTION_KEYS,
+    connectorFixtureModeEnabled: parsed.CONNECTOR_FIXTURE_MODE_ENABLED,
+    connectorLiveWritesEnabled: parsed.CONNECTOR_LIVE_WRITES_ENABLED,
+    httpConnectorAllowedHosts: parseCsvList(parsed.HTTP_CONNECTOR_ALLOWED_HOSTS),
+    httpConnectorAllowedPorts: parsePortList(parsed.HTTP_CONNECTOR_ALLOWED_PORTS),
+    connectorMaxRequestsPerWorkspacePerMin: parsed.CONNECTOR_MAX_REQUESTS_PER_WORKSPACE_PER_MIN,
+    connectorMaxRequestsGlobalPerMin: parsed.CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN,
+    webhookRateLimitMaxPerMin: parsed.WEBHOOK_RATE_LIMIT_MAX_PER_MIN,
   };
 }

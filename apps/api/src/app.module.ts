@@ -4,10 +4,12 @@ import { AuthModule } from './auth/auth.module';
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
 import { ConfigModule } from './config/config.module';
 import type { ApiConfig } from './config/env';
+import { CredentialsModule } from './credentials/credentials.module';
 import { HealthModule } from './health/health.module';
 import { DatabaseModule } from './infrastructure/database/database.module';
 import { QueueModule } from './infrastructure/queue/queue.module';
 import { RunsModule } from './runs/runs.module';
+import { TriggersModule } from './triggers/triggers.module';
 import { WorkflowsModule } from './workflows/workflows.module';
 import { WorkspacesModule } from './workspaces/workspaces.module';
 
@@ -24,7 +26,9 @@ export class AppModule implements NestModule {
         AuthModule,
         HealthModule,
         WorkspacesModule,
+        CredentialsModule,
         WorkflowsModule,
+        TriggersModule,
         RunsModule,
       ],
     };

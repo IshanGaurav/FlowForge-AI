@@ -3,9 +3,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Archive, Copy, ExternalLink, GitBranch, Plus, Search } from 'lucide-react';
-import type { WorkflowListStatusFilter, WorkflowSummary } from '@flowforge/contracts';
-import { apiWorkflows, ApiClientError } from '@/lib/api-client';
+import { Archive, Copy, ExternalLink, FlaskConical, GitBranch, Plus, Search } from 'lucide-react';
+import type {
+  WorkflowListStatusFilter,
+  WorkflowSummary,
+  WorkflowTemplate,
+} from '@flowforge/contracts';
+import { apiTemplates, apiWorkflows, ApiClientError } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import { AppShell } from '@/components/app-shell';
 import { Badge } from '@/components/ui/badge';
@@ -43,6 +47,8 @@ export default function WorkflowsPage() {
   const [newName, setNewName] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [creating, setCreating] = useState(false);
+  const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
+  const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<WorkflowSummary | null>(null);
   const [archiving, setArchiving] = useState(false);
 
@@ -85,6 +91,49 @@ export default function WorkflowsPage() {
   useEffect(() => {
     void loadWorkflows();
   }, [loadWorkflows]);
+
+  useEffect(() => {
+    if (!activeWorkspace) {
+      setTemplates([]);
+      return;
+    }
+    let cancelled = false;
+    void apiTemplates
+      .list(activeWorkspace.id)
+      .then((res) => {
+        if (!cancelled) setTemplates(res.templates);
+      })
+      .catch(() => {
+        if (!cancelled) setTemplates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspace]);
+
+  const handleCreateFromTemplate = async (tpl: WorkflowTemplate) => {
+    if (!activeWorkspace || !csrfToken) return;
+    setError(null);
+    setCreatingTemplateId(tpl.id);
+    try {
+      const created = await apiWorkflows.create(
+        activeWorkspace.id,
+        {
+          name: tpl.name,
+          description: tpl.description,
+          draftDefinition: tpl.definition,
+        },
+        csrfToken,
+      );
+      router.push(`/workflows/${created.id}`);
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : 'Failed to create workflow from template.',
+      );
+    } finally {
+      setCreatingTemplateId(null);
+    }
+  };
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -158,46 +207,91 @@ export default function WorkflowsPage() {
     <AppShell title="Workflows">
       <div className="space-y-6">
         {can('workflows:write') && (
-          <Card>
-            <CardHeader>
-              <CardTitle>New Workflow</CardTitle>
-              <CardDescription>
-                Create a draft workflow and open it directly in the visual builder.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form
-                onSubmit={(e) => void handleCreate(e)}
-                className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end"
-              >
-                <div className="space-y-1.5">
-                  <Label htmlFor="wf-name">Name</Label>
-                  <Input
-                    id="wf-name"
-                    required
-                    maxLength={120}
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="e.g. Incident Triage Pipeline"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="wf-desc">Description (optional)</Label>
-                  <Input
-                    id="wf-desc"
-                    maxLength={1000}
-                    value={newDescription}
-                    onChange={(e) => setNewDescription(e.target.value)}
-                    placeholder="Brief workflow purpose"
-                  />
-                </div>
-                <Button type="submit" disabled={creating || newName.trim().length === 0}>
-                  <Plus className="h-4 w-4" />
-                  {creating ? 'Creating...' : 'Create workflow'}
-                </Button>
-              </form>
-            </CardContent>
-          </Card>
+          <>
+            <Card>
+              <CardHeader>
+                <CardTitle>New Workflow</CardTitle>
+                <CardDescription>
+                  Create a draft workflow and open it directly in the visual builder.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form
+                  onSubmit={(e) => void handleCreate(e)}
+                  className="grid gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end"
+                >
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wf-name">Name</Label>
+                    <Input
+                      id="wf-name"
+                      required
+                      maxLength={120}
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="e.g. Incident Triage Pipeline"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wf-desc">Description (optional)</Label>
+                    <Input
+                      id="wf-desc"
+                      maxLength={1000}
+                      value={newDescription}
+                      onChange={(e) => setNewDescription(e.target.value)}
+                      placeholder="Brief workflow purpose"
+                    />
+                  </div>
+                  <Button type="submit" disabled={creating || newName.trim().length === 0}>
+                    <Plus className="h-4 w-4" />
+                    {creating ? 'Creating...' : 'Create workflow'}
+                  </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            {templates.length > 0 && (
+              <Card>
+                <CardHeader>
+                  <CardTitle>Create from Template</CardTitle>
+                  <CardDescription>
+                    Original FlowForge AI starter graphs. Bind compatible fixture or live
+                    credentials before publishing and running.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="grid gap-3 md:grid-cols-3">
+                  {templates.map((tpl) => (
+                    <div
+                      key={tpl.id}
+                      className="flex flex-col justify-between gap-3 rounded-md border border-[#263042] bg-[#121720] p-4"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-semibold text-[#eef2f7]">{tpl.name}</p>
+                          <Badge variant="amber">
+                            <FlaskConical className="mr-1 h-2.5 w-2.5" />
+                            Fixture-ready
+                          </Badge>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[#94a3b8]">
+                          {tpl.description}
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={creatingTemplateId !== null}
+                        onClick={() => void handleCreateFromTemplate(tpl)}
+                        data-testid={`template-${tpl.id}`}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {creatingTemplateId === tpl.id ? 'Creating...' : 'Use Template'}
+                      </Button>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            )}
+          </>
         )}
 
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

@@ -34,10 +34,21 @@ export const SchedulerEnvSchema = z.object({
   SCHEDULER_OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60000).default(250),
   SCHEDULER_RECOVERY_INTERVAL_MS: z.coerce.number().int().min(200).max(60000).default(2000),
   SCHEDULER_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(500).max(120000).default(5000),
+  SCHEDULER_TRIGGER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
   SCHEDULER_OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(25),
   SCHEDULER_CLAIM_TTL_MS: z.coerce.number().int().min(1000).max(120000).default(15000),
   SCHEDULER_RECONCILE_GRACE_MS: z.coerce.number().int().min(1000).max(300000).default(15000),
   WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
+  CREDENTIAL_ENCRYPTION_KEY_VERSION: z.string().trim().min(1).max(32).default('v1'),
+  CREDENTIAL_ENCRYPTION_KEYS: z.string().trim().default(''),
+  CONNECTOR_FIXTURE_MODE_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  CONNECTOR_LIVE_WRITES_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
 });
 
 export interface SchedulerConfig {
@@ -49,10 +60,15 @@ export interface SchedulerConfig {
   readonly outboxPollIntervalMs: number;
   readonly recoveryIntervalMs: number;
   readonly reconcileIntervalMs: number;
+  readonly triggerPollIntervalMs: number;
   readonly outboxBatchSize: number;
   readonly claimTtlMs: number;
   readonly reconcileGraceMs: number;
   readonly workerMaxAttempts: number;
+  readonly credentialEncryptionKeyVersion: string;
+  readonly credentialEncryptionKeys: string;
+  readonly connectorFixtureModeEnabled: boolean;
+  readonly connectorLiveWritesEnabled: boolean;
 }
 
 export function loadSchedulerEnv(
@@ -68,9 +84,14 @@ export function loadSchedulerEnv(
     outboxPollIntervalMs: parsed.SCHEDULER_OUTBOX_POLL_INTERVAL_MS,
     recoveryIntervalMs: parsed.SCHEDULER_RECOVERY_INTERVAL_MS,
     reconcileIntervalMs: parsed.SCHEDULER_RECONCILE_INTERVAL_MS,
+    triggerPollIntervalMs: parsed.SCHEDULER_TRIGGER_POLL_INTERVAL_MS,
     outboxBatchSize: parsed.SCHEDULER_OUTBOX_BATCH_SIZE,
     claimTtlMs: parsed.SCHEDULER_CLAIM_TTL_MS,
     reconcileGraceMs: parsed.SCHEDULER_RECONCILE_GRACE_MS,
     workerMaxAttempts: parsed.WORKER_MAX_ATTEMPTS,
+    credentialEncryptionKeyVersion: parsed.CREDENTIAL_ENCRYPTION_KEY_VERSION,
+    credentialEncryptionKeys: parsed.CREDENTIAL_ENCRYPTION_KEYS,
+    connectorFixtureModeEnabled: parsed.CONNECTOR_FIXTURE_MODE_ENABLED,
+    connectorLiveWritesEnabled: parsed.CONNECTOR_LIVE_WRITES_ENABLED,
   };
 }

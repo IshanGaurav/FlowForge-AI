@@ -34,6 +34,7 @@ async function bootstrap(): Promise<void> {
 
   const app = await NestFactory.create(AppModule.forRoot(config), {
     logger: ['error', 'warn'],
+    rawBody: true,
   });
 
   configureApiApp(app, config, logger);

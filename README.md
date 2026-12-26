@@ -2,9 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 5 — Visual Workflow Builder & Real-Time Execution Visualization.**
-> Implemented: Open-source React Flow (`@xyflow/react`) visual workflow studio with searchable 13-node palette, typed configuration inspector (5 executable nodes + 8 schema-backed pending nodes using `credentialRef` only), live DAG validation panel with click-to-focus, undo/redo, deterministic auto-layout, canonical JSON drawer, immutable version-history preview & restore-as-draft, separate nullable `draft_layout`/`layout` DB columns (SHA-256 digest invariant), real PostgreSQL-backed Workspace Dashboard & workflow run rollups, filtered executions list, real-time Execution Graph over immutable version snapshots, and authenticated PostgreSQL-backed SSE streaming (`GET /api/v1/workspaces/:wid/runs/:rid/events/stream`) proxied same-origin with resume/fallback polling.
-> External connectors (GitHub/Slack/HTTP), AI agents, MCP integration, and human approvals runtimes are **planned for Phase 6+**.
+> **Current Phase:** **Phase 6 — Secure External Integrations, Credential Vault, Webhooks, Schedules & External Effect Reconciliation.**
+> Implemented: AES-256-GCM versioned credential vault (`OWNER`-only `credentials:manage`, fresh 96-bit nonces, 128-bit auth tag, AAD binding, write-only UI `/credentials`, rotation, revocation, safe `/references` dropdown in Visual Studio); GitHub (`getIssue`, `listIssues`, `listPullRequests`, `getChecks`, fixture-mode `addComment`/`addLabels`), Slack (`slackNotify` with mention neutralization), and SSRF-protected HTTP (`httpRequest` with `ipaddr.js`, DNS pinning, TLS SNI, redirect/size/host/port controls) connectors under `packages/connectors`; cluster-wide atomic Valkey quotas (fail-closed); 3-phase durable External Effect Ledger (`INTENT_RECORDED`, `IN_FLIGHT`, `CONFIRMED`, `DEFINITELY_FAILED`, `NEEDS_REVIEW`) with real child-worker crash reconciliation; signed GitHub webhook ingestion (`POST /api/v1/webhooks/github/:connectionId`, raw-body HMAC-SHA256, dedupe + digest conflict `409`); durable UTC cron schedule triggers (`cron-parser@5.10.7`, `FOR UPDATE SKIP LOCKED`, bounded catch-up); and starter workflow templates.
+> Real **live external writes** remain strictly gated (`422 LIVE_WRITE_APPROVAL_REQUIRED`) until Phase 8 exact-action human approval workflows. AI agents, MCP integration, and human approvals are **planned for Phase 7–8**.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
@@ -84,32 +84,33 @@ Visit:
 
 ## Root Commands
 
-| Command                      | Purpose                                                                  |
-| ---------------------------- | ------------------------------------------------------------------------ |
-| `pnpm dev`                   | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
-| `pnpm build`                 | Build all packages then all applications                                 |
-| `pnpm build:packages`        | Build workspace packages only                                            |
-| `pnpm build:apps`            | Build workspace applications only                                        |
-| `pnpm lint`                  | Run ESLint across the monorepo (includes web/server import boundaries)   |
-| `pnpm typecheck`             | Run `tsc --noEmit` across all workspaces                                 |
-| `pnpm format`                | Format repository files with Prettier                                    |
-| `pnpm format:check`          | Verify Prettier formatting                                               |
-| `pnpm test`                  | Run unit tests (no Docker required)                                      |
-| `pnpm test:integration`      | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
-| `pnpm test:e2e`              | Run Playwright E2E suite (Visual Studio & Live SSE) against live stack   |
-| `pnpm test:crash-experiment` | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
-| `pnpm check`                 | Run `format:check`, `lint`, `typecheck`, and `test`                      |
-| `pnpm infra:up`              | Start local PostgreSQL and Valkey via Docker Compose                     |
-| `pnpm infra:down`            | Stop local Docker Compose services                                       |
-| `pnpm infra:status`          | Show container status                                                    |
-| `pnpm infra:logs`            | Inspect recent container logs                                            |
-| `pnpm infra:health`          | Show container table with health state                                   |
-| `pnpm db:generate`           | Generate Prisma Client                                                   |
-| `pnpm db:migrate`            | Create/apply Prisma migrations in development                            |
-| `pnpm db:migrate:deploy`     | Apply committed migrations (CI / fresh environments)                     |
-| `pnpm db:migrate:status`     | Verify Prisma migration status against the configured database           |
-| `pnpm db:seed`               | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
-| `pnpm queue:smoke`           | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
+| Command                             | Purpose                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------ |
+| `pnpm dev`                          | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
+| `pnpm build`                        | Build all packages then all applications                                 |
+| `pnpm build:packages`               | Build workspace packages only                                            |
+| `pnpm build:apps`                   | Build workspace applications only                                        |
+| `pnpm lint`                         | Run ESLint across the monorepo (includes web/server import boundaries)   |
+| `pnpm typecheck`                    | Run `tsc --noEmit` across all workspaces                                 |
+| `pnpm format`                       | Format repository files with Prettier                                    |
+| `pnpm format:check`                 | Verify Prettier formatting                                               |
+| `pnpm test`                         | Run unit tests (no Docker required)                                      |
+| `pnpm test:integration`             | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
+| `pnpm test:e2e`                     | Run Playwright E2E suite (Visual Studio & Live SSE) against live stack   |
+| `pnpm test:crash-experiment`        | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
+| `pnpm test:effect-crash-experiment` | Run external-effect crash & read-only reconciliation experiments (A/B)   |
+| `pnpm check`                        | Run `format:check`, `lint`, `typecheck`, and `test`                      |
+| `pnpm infra:up`                     | Start local PostgreSQL and Valkey via Docker Compose                     |
+| `pnpm infra:down`                   | Stop local Docker Compose services                                       |
+| `pnpm infra:status`                 | Show container status                                                    |
+| `pnpm infra:logs`                   | Inspect recent container logs                                            |
+| `pnpm infra:health`                 | Show container table with health state                                   |
+| `pnpm db:generate`                  | Generate Prisma Client                                                   |
+| `pnpm db:migrate`                   | Create/apply Prisma migrations in development                            |
+| `pnpm db:migrate:deploy`            | Apply committed migrations (CI / fresh environments)                     |
+| `pnpm db:migrate:status`            | Verify Prisma migration status against the configured database           |
+| `pnpm db:seed`                      | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
+| `pnpm queue:smoke`                  | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
 
 ## Documentation
 

@@ -16,12 +16,22 @@ export const TRIGGER_NODE_TYPES: readonly NodeType[] = [
 
 export const TRIGGER_NODE_TYPE_SET: ReadonlySet<NodeType> = new Set(TRIGGER_NODE_TYPES);
 
+export type NodeExecutionPolicy =
+  | 'deterministic'
+  | 'trigger_event'
+  | 'live_read_connector'
+  | 'fixture_write_connector'
+  | 'pending_phase7'
+  | 'pending_phase8';
+
 /**
- * Node registry metadata aligned with Phase 1 Section 5.
- * Phase 4 enables runtime execution strictly for deterministic core nodes
- * (`manualTrigger`, `transform`, `condition`, `join`, `output`).
- * External connectors, webhook/schedule triggers, AI agents, and human approvals
- * remain non-executable until subsequent phases.
+ * Node registry metadata aligned with Phase 1 Section 5 & Phase 6 policies.
+ * - Deterministic nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`) execute directly.
+ * - Event triggers (`webhookTrigger`, `scheduleTrigger`) execute via verified trigger contexts.
+ * - Read connectors (`githubRead`, `httpRequest` GET) support authorized live & fixture transports.
+ * - Write connectors (`githubAction`, `slackNotify`, `httpRequest` write) require the durable external
+ *   effect ledger; fixture writes run in fixture mode while live writes remain gated until Phase 8.
+ * - `aiAgent` (Phase 7) and `humanApproval` (Phase 8) remain non-executable.
  */
 export interface NodeRegistryEntry {
   readonly type: NodeType;
@@ -31,6 +41,7 @@ export interface NodeRegistryEntry {
   readonly minInboundEdges: number;
   readonly maxInboundEdges: number | null;
   readonly executableInCurrentPhase: boolean;
+  readonly executionPolicy: NodeExecutionPolicy;
   readonly configSchema: z.ZodType;
 }
 
@@ -63,6 +74,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 0,
     maxInboundEdges: 0,
     executableInCurrentPhase: true,
+    executionPolicy: 'deterministic',
     configSchema: z
       .object({
         description: z.string().max(240).optional(),
@@ -77,11 +89,16 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 0,
     maxInboundEdges: 0,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'trigger_event',
     configSchema: z
       .object({
         source: z.enum(['github']).default('github'),
         credentialRef: z.string().min(1).max(128).optional(),
+        event: z.enum(['issues', 'pull_request', 'ping']).optional(),
+        actions: z.array(z.string().min(1).max(40)).max(20).optional(),
+        repository: z.string().min(3).max(200).optional(),
+        ...BaseNodeConfigCommon,
       })
       .strict(),
   },
@@ -92,11 +109,13 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 0,
     maxInboundEdges: 0,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'trigger_event',
     configSchema: z
       .object({
         cron: SafeCronSchema,
         timeZone: z.literal('UTC').default('UTC'),
+        ...BaseNodeConfigCommon,
       })
       .strict(),
   },
@@ -108,6 +127,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 1,
     maxInboundEdges: null,
     executableInCurrentPhase: true,
+    executionPolicy: 'deterministic',
     configSchema: z
       .object({
         fields: z.record(
@@ -126,6 +146,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 1,
     maxInboundEdges: null,
     executableInCurrentPhase: true,
+    executionPolicy: 'deterministic',
     configSchema: z
       .object({
         field: SafeFieldPathSchema,
@@ -143,6 +164,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 2,
     maxInboundEdges: null,
     executableInCurrentPhase: true,
+    executionPolicy: 'deterministic',
     configSchema: z
       .object({
         strategy: z.enum(['waitForAllActive']).default('waitForAllActive'),
@@ -157,13 +179,18 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'live_read_connector',
     configSchema: z
       .object({
         credentialRef: z.string().min(1).max(128).optional(),
         operation: z.enum(['getIssue', 'listIssues', 'listPullRequests', 'getChecks']),
         owner: z.string().min(1).max(100),
         repo: z.string().min(1).max(100),
+        issueNumber: z.number().int().positive().max(10_000_000).optional(),
+        ref: z.string().min(1).max(200).optional(),
+        state: z.enum(['open', 'closed', 'all']).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
         ...BaseNodeConfigCommon,
       })
       .strict(),
@@ -175,13 +202,17 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'fixture_write_connector',
     configSchema: z
       .object({
         credentialRef: z.string().min(1).max(128).optional(),
         operation: z.enum(['addComment', 'addLabels']),
         owner: z.string().min(1).max(100),
         repo: z.string().min(1).max(100),
+        issueNumber: z.number().int().positive().max(10_000_000).optional(),
+        commentBody: z.string().min(1).max(4000).optional(),
+        labels: z.array(z.string().trim().min(1).max(50)).min(1).max(10).optional(),
         ...BaseNodeConfigCommon,
       })
       .strict(),
@@ -193,12 +224,16 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'live_read_connector',
     configSchema: z
       .object({
         method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
         url: z.string().url().max(2048),
         credentialRef: z.string().min(1).max(128).optional(),
+        headers: z.record(z.string().min(1).max(64), z.string().max(1024)).optional(),
+        body: z.record(z.string(), z.unknown()).optional(),
+        followRedirects: z.boolean().default(false).optional(),
         ...BaseNodeConfigCommon,
       })
       .strict(),
@@ -210,7 +245,8 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
+    executableInCurrentPhase: true,
+    executionPolicy: 'fixture_write_connector',
     configSchema: z
       .object({
         credentialRef: z.string().min(1).max(128).optional(),
@@ -228,6 +264,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 1,
     maxInboundEdges: null,
     executableInCurrentPhase: false,
+    executionPolicy: 'pending_phase7',
     configSchema: z
       .object({
         provider: z.enum(['gemini', 'groq', 'ollama', 'mock']).default('mock'),
@@ -247,6 +284,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 1,
     maxInboundEdges: null,
     executableInCurrentPhase: false,
+    executionPolicy: 'pending_phase8',
     configSchema: z
       .object({
         summary: z.string().min(1).max(500),
@@ -263,6 +301,7 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     minInboundEdges: 1,
     maxInboundEdges: null,
     executableInCurrentPhase: true,
+    executionPolicy: 'deterministic',
     configSchema: EmptyConfigSchema.extend({
       label: z.string().max(120).optional(),
       ...BaseNodeConfigCommon,
@@ -317,9 +356,15 @@ export const GraphValidationSummarySchema = z.object({
 
 export const EXECUTABLE_NODE_TYPES: readonly NodeType[] = [
   'manualTrigger',
+  'webhookTrigger',
+  'scheduleTrigger',
   'transform',
   'condition',
   'join',
+  'githubRead',
+  'githubAction',
+  'httpRequest',
+  'slackNotify',
   'output',
 ];
 

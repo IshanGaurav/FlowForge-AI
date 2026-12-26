@@ -7,6 +7,11 @@ import {
   type SmokeTestJobResult,
   type WorkflowNodeJobPayload,
 } from '@flowforge/contracts';
+import {
+  CredentialCipher,
+  ValkeyConnectorQuota,
+  createDefaultConnectorRegistry,
+} from '@flowforge/connectors';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
 import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
 import type { WorkerConfig } from './config/env';
@@ -21,6 +26,7 @@ export class WorkerRuntime {
   private workflowWorker: Worker<WorkflowNodeJobPayload, ProcessJobOutcome> | undefined;
   private smokeConnection: ReturnType<typeof createValkeyConnection> | undefined;
   private workflowConnection: ReturnType<typeof createValkeyConnection> | undefined;
+  private quotaConnection: ReturnType<typeof createValkeyConnection> | undefined;
 
   constructor(
     private readonly config: WorkerConfig,
@@ -38,6 +44,7 @@ export class WorkerRuntime {
 
     this.smokeConnection = createValkeyConnection(this.config.valkeyUrl);
     this.workflowConnection = createValkeyConnection(this.config.valkeyUrl);
+    this.quotaConnection = createValkeyConnection(this.config.valkeyUrl);
 
     const pong = await this.smokeConnection.ping();
     if (pong !== 'PONG') {
@@ -73,11 +80,33 @@ export class WorkerRuntime {
       );
     });
 
-    // 2. Phase 4 durable workflow execution queue worker.
+    // 2. Phase 4–6 durable workflow execution & connector queue worker.
+    let credentialCipher: CredentialCipher | null = null;
+    if (this.config.credentialEncryptionKeys.length > 0) {
+      credentialCipher = CredentialCipher.fromEnv(
+        this.config.credentialEncryptionKeyVersion,
+        this.config.credentialEncryptionKeys,
+      );
+    }
+    const connectorQuota = new ValkeyConnectorQuota(this.quotaConnection, {
+      perWorkspacePerMin: this.config.connectorMaxRequestsPerWorkspacePerMin,
+      globalPerMin: this.config.connectorMaxRequestsGlobalPerMin,
+    });
+
     const processor = new WorkflowNodeProcessor({
       prisma: this.prisma,
       logger: this.logger,
       workerId: this.workerId,
+      connectorRegistry: createDefaultConnectorRegistry(),
+      credentialCipher,
+      connectorQuota,
+      connectorPolicy: {
+        fixtureModeEnabled: this.config.connectorFixtureModeEnabled,
+        allowLiveWrites: this.config.connectorLiveWritesEnabled,
+        httpAllowedHosts: this.config.httpConnectorAllowedHosts,
+        httpAllowedPorts: this.config.httpConnectorAllowedPorts,
+        requestTimeoutMs: this.config.defaultNodeTimeoutMs,
+      },
       leaseDurationMs: this.config.leaseDurationMs,
       heartbeatIntervalMs: this.config.heartbeatIntervalMs,
       maxConcurrencyPerWorkspace: this.config.maxConcurrencyPerWorkspace,
@@ -149,6 +178,11 @@ export class WorkerRuntime {
     if (this.workflowConnection) {
       this.workflowConnection.disconnect();
       this.workflowConnection = undefined;
+    }
+
+    if (this.quotaConnection) {
+      this.quotaConnection.disconnect();
+      this.quotaConnection = undefined;
     }
 
     if (this.smokeConnection) {

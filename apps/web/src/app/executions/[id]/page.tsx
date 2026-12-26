@@ -3,8 +3,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { ArrowLeft, Radio, RefreshCw, RotateCcw, Square } from 'lucide-react';
-import type { NodeRunStatus, WorkflowDefinition, WorkflowRunStatus } from '@flowforge/contracts';
+import { AlertTriangle, ArrowLeft, Radio, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import type {
+  EffectStatus,
+  NodeRunStatus,
+  WorkflowDefinition,
+  WorkflowRunStatus,
+} from '@flowforge/contracts';
 import { apiRuns, ApiClientError } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import type { SseConnectionStatus } from '@/lib/sse-client';
@@ -34,6 +39,12 @@ function nodeBadgeVariant(status: NodeRunStatus): 'teal' | 'amber' | 'rose' | 'n
   if (status === 'SUCCEEDED') return 'teal';
   if (status === 'FAILED' || status === 'NEEDS_REVIEW') return 'rose';
   if (status === 'SKIPPED' || status === 'CANCELLED' || status === 'PENDING') return 'neutral';
+  return 'amber';
+}
+
+function effectBadgeVariant(status: EffectStatus): 'teal' | 'amber' | 'rose' | 'neutral' {
+  if (status === 'CONFIRMED') return 'teal';
+  if (status === 'NEEDS_REVIEW' || status === 'DEFINITELY_FAILED') return 'rose';
   return 'amber';
 }
 
@@ -80,6 +91,7 @@ export default function ExecutionDetailPage() {
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [reconcilingEffectId, setReconcilingEffectId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -133,6 +145,22 @@ export default function ExecutionDetailPage() {
       setActionError(err instanceof ApiClientError ? err.message : 'Failed to rerun workflow.');
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleReconcileEffect = async (effectId: string) => {
+    if (!activeWorkspace || !run || !csrfToken) return;
+    setReconcilingEffectId(effectId);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const res = await apiRuns.reconcileEffect(activeWorkspace.id, run.id, effectId, csrfToken);
+      setNotice(`Read-only reconciliation: ${res.reconciliationStatus} — ${res.note}`);
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof ApiClientError ? err.message : 'Reconciliation check failed.');
+    } finally {
+      setReconcilingEffectId(null);
     }
   };
 
@@ -269,6 +297,34 @@ export default function ExecutionDetailPage() {
                   <p className="text-[#94a3b8]">Stream Cursor</p>
                   <p className="font-mono-tech mt-1 text-[#eef2f7]">seq #{lastSeq}</p>
                 </div>
+                <div className="rounded border border-[#263042] bg-[#121720] p-3">
+                  <p className="text-[#94a3b8]">Trigger</p>
+                  <p className="font-mono-tech mt-1 text-[#eef2f7]">
+                    {run.triggerType}
+                    {run.actorType ? ` · ${run.actorType}` : ''}
+                  </p>
+                </div>
+                {run.triggerOccurrenceKey && (
+                  <div className="sm:col-span-2 lg:col-span-3 rounded border border-[#263042] bg-[#121720] p-3">
+                    <p className="text-[#94a3b8]">Trigger Occurrence Key</p>
+                    <p className="font-mono-tech mt-1 break-all text-[#eef2f7]">
+                      {run.triggerOccurrenceKey}
+                    </p>
+                  </div>
+                )}
+                {run.status === 'NEEDS_REVIEW' && (
+                  <div
+                    role="alert"
+                    className="sm:col-span-2 lg:col-span-4 flex items-start gap-2 rounded border border-[#f59e0b]/40 bg-[#f59e0b]/10 p-3 text-[#fde68a]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <p>
+                      <strong>Manual review required.</strong> One or more external side effects
+                      could not be confirmed safely after a timeout, disconnect, or worker crash.
+                      FlowForge AI refused blind resend to prevent duplicate external actions.
+                    </p>
+                  </div>
+                )}
                 {run.errorMessage && (
                   <div className="sm:col-span-2 lg:col-span-4 rounded border border-[#f43f5e]/30 bg-[#f43f5e]/10 p-3 text-[#fecdd3] break-words">
                     <span className="font-mono-tech font-semibold">[{run.errorCode}]</span>{' '}
@@ -346,6 +402,75 @@ export default function ExecutionDetailPage() {
                 ))}
               </CardContent>
             </Card>
+
+            {/* External Effects Ledger (Phase 6) */}
+            {run.effects && run.effects.length > 0 && (
+              <Card className="min-w-0" data-testid="effects-ledger-card">
+                <CardHeader>
+                  <CardTitle>External Effects Ledger ({run.effects.length})</CardTitle>
+                  <CardDescription>
+                    Durable 3-phase intent records guarding side-effecting connector actions.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  {run.effects.map((eff) => (
+                    <div
+                      key={eff.id}
+                      className="space-y-2 rounded-md border border-[#263042] bg-[#121720] p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-tech font-semibold text-[#eef2f7]">
+                            {eff.connectorKind}.{eff.action}
+                          </span>
+                          <Badge variant={effectBadgeVariant(eff.status)}>{eff.status}</Badge>
+                          <Badge variant="neutral">{eff.transportMode}</Badge>
+                          <span className="font-mono-tech text-[10px] text-[#64748b]">
+                            reconciliations={eff.reconciliationCount}
+                          </span>
+                        </div>
+                        {can('workflows:execute') &&
+                          (eff.status === 'IN_FLIGHT' || eff.status === 'NEEDS_REVIEW') && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={reconcilingEffectId === eff.id}
+                              onClick={() => void handleReconcileEffect(eff.id)}
+                              data-testid={`reconcile-effect-${eff.id}`}
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              {reconcilingEffectId === eff.id
+                                ? 'Checking...'
+                                : 'Reconcile (Read-only)'}
+                            </Button>
+                          )}
+                      </div>
+                      <p className="font-mono-tech text-[10px] text-[#94a3b8] break-all">
+                        key={eff.logicalEffectKey}
+                        {eff.externalRef ? ` · ref=${eff.externalRef}` : ''}
+                      </p>
+                      {eff.errorMessage && (
+                        <p className="text-[11px] text-[#fecdd3] break-words">
+                          [{eff.errorCode}] {eff.errorMessage}
+                        </p>
+                      )}
+                      {eff.reconciliationLog.length > 0 && (
+                        <div className="space-y-1 border-t border-[#263042] pt-2">
+                          {eff.reconciliationLog.map((entry, idx) => (
+                            <p
+                              key={`${eff.id}-recon-${idx}`}
+                              className="font-mono-tech text-[10px] text-[#cbd5e1] break-words"
+                            >
+                              [{entry.source} · {entry.status}] {entry.note}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            )}
 
             {/* Durable Ordered Execution Events */}
             <Card className="min-w-0">

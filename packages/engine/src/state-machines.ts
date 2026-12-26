@@ -153,12 +153,15 @@ export function evaluateWorkflowRunFinalStatus(
 
   let hasRunning = false;
   let hasFailed = false;
+  let hasNeedsReview = false;
   let hasIncomplete = false;
   let succeededCount = 0;
 
   for (const status of input.nodeStatuses) {
     if (status === 'RUNNING') {
       hasRunning = true;
+    } else if (status === 'NEEDS_REVIEW') {
+      hasNeedsReview = true;
     } else if (status === 'FAILED') {
       hasFailed = true;
     } else if (status === 'SUCCEEDED') {
@@ -176,6 +179,11 @@ export function evaluateWorkflowRunFinalStatus(
   // Must wait for in-flight siblings before finalizing the workflow run.
   if (hasRunning) {
     return null;
+  }
+
+  // Unresolved external effects must NEVER be masked as CANCELLED or SUCCEEDED.
+  if (hasNeedsReview || input.stopReason === 'EFFECT_NEEDS_REVIEW') {
+    return 'NEEDS_REVIEW';
   }
 
   if (input.currentRunStatus === 'CANCEL_REQUESTED' || input.stopReason === 'USER_CANCELLED') {

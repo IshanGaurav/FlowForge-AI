@@ -7,14 +7,19 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import {
+  COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
+  CredentialMetadataSchema,
   RUN_INPUT_MAX_BYTES,
+  ReconciliationLogEntrySchema,
   WorkflowDefinitionSchema,
   WorkflowLayoutSchema,
   findUnsupportedExecutionNodeTypes,
   hasWorkspacePermission,
   type CreateWorkflowRunRequest,
   type CreateWorkflowRunResponse,
+  type CredentialType,
   type EdgeRunSummary,
+  type EffectSummary,
   type ExecutionEventItem,
   type ListRunEventsQuery,
   type ListRunEventsResponse,
@@ -23,14 +28,22 @@ import {
   type MembershipRole,
   type NodeAttemptSummary,
   type NodeRunSummary,
+  type ReconcileEffectResponse,
   type RerunWorkflowRunRequest,
   type WorkflowRunDetail,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
 } from '@flowforge/contracts';
 import {
+  CredentialCipher,
+  computeLogicalEffectKey,
+  createDefaultConnectorRegistry,
+  type ResolvedCredential,
+} from '@flowforge/connectors';
+import {
   Prisma,
   appendExecutionEvents,
+  createWorkflowRunInTx,
   getDbNow,
   lockWorkflowRunForUpdate,
 } from '@flowforge/database';
@@ -42,6 +55,7 @@ import {
   validateWorkflowGraph,
 } from '@flowforge/engine';
 import { AuditService } from '../audit/audit.service';
+import { ApiConfigService } from '../config/api-config.service';
 import { DatabaseService } from '../infrastructure/database/database.service';
 
 interface RunRowWithRelations {
@@ -51,6 +65,10 @@ interface RunRowWithRelations {
   workflowVersionId: string;
   initiatedByUserId: string | null;
   triggerType: 'MANUAL' | 'WEBHOOK' | 'SCHEDULE';
+  triggerId: string | null;
+  triggerOccurrenceKey: string | null;
+  webhookDeliveryId: string | null;
+  actorType: string;
   input: Prisma.JsonValue;
   status: WorkflowRunStatus;
   idempotencyKey: string | null;
@@ -85,6 +103,10 @@ function toRunSummary(row: RunRowWithRelations): WorkflowRunSummary {
     workflowVersionNumber: row.workflowVersion.version,
     initiatedByUserId: row.initiatedByUserId,
     triggerType: row.triggerType,
+    triggerId: row.triggerId,
+    triggerOccurrenceKey: row.triggerOccurrenceKey,
+    webhookDeliveryId: row.webhookDeliveryId,
+    actorType: row.actorType,
     status: row.status,
     idempotencyKey: row.idempotencyKey,
     parentRunId: row.parentRunId,
@@ -124,10 +146,81 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
+function toEffectSummary(row: {
+  id: string;
+  workspaceId: string;
+  runId: string;
+  nodeRunId: string;
+  logicalEffectKey: string;
+  connectorKind: string;
+  action: string;
+  transportMode: string;
+  requestDigest: string;
+  status: EffectSummary['status'];
+  externalRef: string | null;
+  sanitizedMeta: Prisma.JsonValue;
+  outcome: Prisma.JsonValue | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  reconciliationCount: number;
+  reconciliationLog: Prisma.JsonValue;
+  sentAt: Date | null;
+  resolvedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}): EffectSummary {
+  const logRaw = Array.isArray(row.reconciliationLog) ? row.reconciliationLog : [];
+  const parsedLog = logRaw
+    .map((entry) => ReconciliationLogEntrySchema.safeParse(entry))
+    .filter((r) => r.success)
+    .map((r) => r.data);
+
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    runId: row.runId,
+    nodeRunId: row.nodeRunId,
+    logicalEffectKey: row.logicalEffectKey,
+    connectorKind: row.connectorKind,
+    action: row.action,
+    transportMode: row.transportMode,
+    requestDigest: row.requestDigest,
+    status: row.status,
+    externalRef: row.externalRef,
+    sanitizedMeta:
+      row.sanitizedMeta !== null &&
+      typeof row.sanitizedMeta === 'object' &&
+      !Array.isArray(row.sanitizedMeta)
+        ? (row.sanitizedMeta as Record<string, unknown>)
+        : {},
+    outcome: row.outcome,
+    errorCode: row.errorCode,
+    errorMessage: row.errorMessage,
+    reconciliationCount: row.reconciliationCount,
+    reconciliationLog: parsedLog,
+    sentAt: row.sentAt ? row.sentAt.toISOString() : null,
+    resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function isSideEffectingNode(nodeType: string, config: Record<string, unknown>): boolean {
+  if (nodeType === 'githubAction' || nodeType === 'slackNotify') {
+    return true;
+  }
+  if (nodeType === 'httpRequest') {
+    const method = typeof config.method === 'string' ? config.method.toUpperCase() : 'GET';
+    return method !== 'GET' && method !== 'HEAD';
+  }
+  return false;
+}
+
 @Injectable()
 export class RunsService {
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
+    @Inject(ApiConfigService) private readonly config: ApiConfigService,
     @Inject(AuditService) private readonly auditService: AuditService,
   ) {}
 
@@ -203,7 +296,7 @@ export class RunsService {
     const unsupported = findUnsupportedExecutionNodeTypes(parsedDef.data);
     if (unsupported.length > 0) {
       throw new UnprocessableEntityException({
-        message: `Workflow contains node types that are not executable in Phase 4: ${unsupported.join(', ')}.`,
+        message: `Workflow contains node types that are not executable in the current runtime: ${unsupported.join(', ')}.`,
         details: unsupported.map((nodeType) => ({
           field: 'nodeType',
           issue: `Unsupported execution node type "${nodeType}".`,
@@ -211,94 +304,76 @@ export class RunsService {
       });
     }
 
-    const graphInit = initializeRunGraph(parsedDef.data);
-    const now = await getDbNow(tx);
+    // Pre-flight credential, fixture-mode, and live-write approval policy validation.
+    for (const node of parsedDef.data.nodes) {
+      const cfg = (node.config ?? {}) as Record<string, unknown>;
+      const sideEffecting = isSideEffectingNode(node.type, cfg);
+      const credRef =
+        typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+          ? cfg.credentialRef.trim()
+          : null;
 
-    const createdRun = await tx.workflowRun.create({
-      data: {
-        workspaceId: params.workspaceId,
-        workflowId: params.workflowId,
-        workflowVersionId: version.id,
-        initiatedByUserId: params.actorUserId,
-        triggerType: 'MANUAL',
-        input: params.input as Prisma.InputJsonValue,
-        status: 'QUEUED',
-        idempotencyKey: params.idempotencyKey,
-        requestFingerprint: params.requestFingerprint,
-        parentRunId: params.parentRunId,
-      },
-      include: {
-        workflow: { select: { name: true } },
-        workflowVersion: { select: { version: true } },
-      },
-    });
-
-    await tx.nodeRun.createMany({
-      data: graphInit.nodes.map((node) => ({
-        workspaceId: params.workspaceId,
-        runId: createdRun.id,
-        nodeId: node.nodeId,
-        nodeType: node.nodeType,
-        status: node.status,
-        dispatchGeneration: node.dispatchGeneration,
-      })),
-    });
-
-    if (graphInit.edges.length > 0) {
-      await tx.edgeRun.createMany({
-        data: graphInit.edges.map((edge) => ({
-          workspaceId: params.workspaceId,
-          runId: createdRun.id,
-          fromNodeId: edge.fromNodeId,
-          toNodeId: edge.toNodeId,
-          port: edge.port,
-          state: edge.state,
-        })),
-      });
+      if (credRef) {
+        const credential = await tx.credential.findFirst({
+          where: { id: credRef, workspaceId: params.workspaceId },
+          select: { id: true, type: true, isFixture: true, revokedAt: true },
+        });
+        if (!credential) {
+          throw new UnprocessableEntityException({
+            message: `Node "${node.id}" references a credential that does not exist in this workspace.`,
+            details: [{ field: 'credentialRef', issue: 'Credential not found in workspace.' }],
+          });
+        }
+        if (credential.revokedAt !== null) {
+          throw new UnprocessableEntityException({
+            message: `Node "${node.id}" references a revoked credential.`,
+            details: [{ field: 'credentialRef', issue: 'Credential has been revoked.' }],
+          });
+        }
+        const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[node.type];
+        if (allowedTypes && !allowedTypes.includes(credential.type as CredentialType)) {
+          throw new UnprocessableEntityException({
+            message: `Credential type ${credential.type} is incompatible with node type ${node.type}.`,
+            details: [{ field: 'credentialRef', issue: 'Incompatible credential type.' }],
+          });
+        }
+        if (credential.isFixture && !this.config.connectorFixtureModeEnabled) {
+          throw new UnprocessableEntityException({
+            message: `FIXTURE_MODE_DISABLED: Fixture credential on node "${node.id}" cannot run when fixture mode is disabled.`,
+            details: [{ field: 'credentialRef', issue: 'FIXTURE_MODE_DISABLED' }],
+          });
+        }
+        if (sideEffecting && !credential.isFixture && !this.config.connectorLiveWritesEnabled) {
+          throw new UnprocessableEntityException({
+            message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) would perform a live external write, which is gated until Phase 8 approval workflows.`,
+            details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
+          });
+        }
+      } else if (sideEffecting && !this.config.connectorLiveWritesEnabled) {
+        throw new UnprocessableEntityException({
+          message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) requires a fixture credential or Phase 8 approval policy before executing side effects.`,
+          details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
+        });
+      }
     }
 
-    const triggerNodeRun = await tx.nodeRun.findUniqueOrThrow({
-      where: {
-        runId_nodeId: { runId: createdRun.id, nodeId: graphInit.triggerNodeId },
-      },
-      select: { id: true, nodeId: true, dispatchGeneration: true },
+    const graphInit = initializeRunGraph(parsedDef.data);
+    const { createdRun } = await createWorkflowRunInTx(tx, {
+      workspaceId: params.workspaceId,
+      workflowId: params.workflowId,
+      workflowVersionId: version.id,
+      workflowVersionNumber: version.version,
+      triggerType: 'MANUAL',
+      initiatedByUserId: params.actorUserId,
+      actorType: 'USER',
+      input: params.input,
+      idempotencyKey: params.idempotencyKey,
+      requestFingerprint: params.requestFingerprint,
+      parentRunId: params.parentRunId,
+      triggerNodeId: graphInit.triggerNodeId,
+      nodes: graphInit.nodes,
+      edges: graphInit.edges,
     });
-
-    // Transactional outbox record written atomically with run creation.
-    // Queue availability is NOT required to accept and persist a run.
-    await tx.outbox.create({
-      data: {
-        workspaceId: params.workspaceId,
-        runId: createdRun.id,
-        nodeRunId: triggerNodeRun.id,
-        kind: 'DISPATCH_NODE',
-        dispatchGeneration: triggerNodeRun.dispatchGeneration,
-        status: 'PENDING',
-        availableAt: now,
-      },
-    });
-
-    await appendExecutionEvents(tx, params.workspaceId, createdRun.id, [
-      {
-        type: 'run.created',
-        payload: {
-          workflowId: params.workflowId,
-          workflowVersionId: version.id,
-          workflowVersionNumber: version.version,
-          parentRunId: params.parentRunId,
-          triggerType: 'MANUAL',
-        },
-      },
-      {
-        type: 'node.ready',
-        payload: {
-          nodeId: triggerNodeRun.nodeId,
-          nodeRunId: triggerNodeRun.id,
-          dispatchGeneration: triggerNodeRun.dispatchGeneration,
-          reason: 'initial_trigger',
-        },
-      },
-    ]);
 
     await this.auditService.record(tx, {
       workspaceId: params.workspaceId,
@@ -713,6 +788,9 @@ export class RunsService {
         edgeRuns: {
           orderBy: [{ fromNodeId: 'asc' }, { toNodeId: 'asc' }, { port: 'asc' }],
         },
+        effects: {
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        },
       },
     });
 
@@ -784,6 +862,237 @@ export class RunsService {
       workflowVersionLayout: parsedLayout?.success ? parsedLayout.data : null,
       nodeRuns,
       edgeRuns,
+      effects: row.effects.map(toEffectSummary),
+    };
+  }
+
+  /**
+   * Performs a read-only external effect reconciliation check.
+   * NEVER resends a side effect and NEVER silently overwrites terminal `NEEDS_REVIEW` history.
+   */
+  async reconcileEffectReadOnly(
+    workspaceId: string,
+    runId: string,
+    effectId: string,
+    actorUserId: string,
+  ): Promise<ReconcileEffectResponse> {
+    const db = this.database.getClient();
+    const effect = await db.effect.findFirst({
+      where: { id: effectId, workspaceId, runId },
+      include: {
+        run: {
+          select: {
+            id: true,
+            input: true,
+            workflowVersion: { select: { definition: true } },
+            nodeRuns: { select: { id: true, nodeId: true, output: true } },
+          },
+        },
+        nodeRun: { select: { id: true, nodeId: true, nodeType: true } },
+      },
+    });
+
+    if (!effect) {
+      throw new NotFoundException('External effect not found for this workflow run.');
+    }
+    if (effect.status !== 'IN_FLIGHT' && effect.status !== 'NEEDS_REVIEW') {
+      throw new ConflictException(
+        `Effect status "${effect.status}" does not require reconciliation.`,
+      );
+    }
+
+    const parsedDef = WorkflowDefinitionSchema.safeParse(effect.run.workflowVersion.definition);
+    const node = parsedDef.success
+      ? parsedDef.data.nodes.find((n) => n.id === effect.nodeRun.nodeId)
+      : undefined;
+
+    const registry = createDefaultConnectorRegistry();
+    const connector = node
+      ? registry.get(node.type as Parameters<typeof registry.get>[0])
+      : undefined;
+
+    let reconciliationStatus: 'confirmed' | 'not_found' | 'uncertain' = 'uncertain';
+    let externalRef: string | undefined;
+    let outcome: Record<string, unknown> | undefined;
+    let note = 'Read-only provider lookup is unavailable for this connector or fixture state.';
+
+    if (connector?.reconcile && node) {
+      const cfg = (node.config ?? {}) as Record<string, unknown>;
+      let credential: ResolvedCredential | undefined;
+      const credRef =
+        typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+          ? cfg.credentialRef.trim()
+          : null;
+
+      if (credRef) {
+        const credRow = await db.credential.findFirst({
+          where: { id: credRef, workspaceId, revokedAt: null },
+        });
+        if (credRow) {
+          try {
+            const cipher = CredentialCipher.fromEnv(
+              this.config.credentialEncryptionKeyVersion,
+              this.config.credentialEncryptionKeys,
+            );
+            const secret = cipher.decryptSecret(
+              {
+                ciphertext: Buffer.from(credRow.ciphertext),
+                nonce: Buffer.from(credRow.nonce),
+                authTag: Buffer.from(credRow.authTag),
+                keyVersion: credRow.keyVersion,
+              },
+              { workspaceId, credentialId: credRow.id, type: credRow.type },
+            );
+            const metaParsed = CredentialMetadataSchema.safeParse(credRow.metadata ?? {});
+            credential = {
+              id: credRow.id,
+              workspaceId,
+              type: credRow.type,
+              label: credRow.label,
+              isFixture: credRow.isFixture,
+              metadata: metaParsed.success ? metaParsed.data : {},
+              secret,
+            };
+          } catch {
+            note = 'Unable to decrypt credential for read-only reconciliation check.';
+          }
+        }
+      }
+
+      if (effect.transportMode === 'live' && (!credRef || credential)) {
+        const allOutputs: Record<string, Record<string, unknown>> = {};
+        for (const nr of effect.run.nodeRuns) {
+          if (nr.output !== null && typeof nr.output === 'object' && !Array.isArray(nr.output)) {
+            allOutputs[nr.nodeId] = nr.output as Record<string, unknown>;
+          }
+        }
+        const safeInput =
+          effect.run.input !== null &&
+          typeof effect.run.input === 'object' &&
+          !Array.isArray(effect.run.input)
+            ? (effect.run.input as Record<string, unknown>)
+            : {};
+
+        try {
+          const result = await connector.reconcile(cfg, {
+            workspaceId,
+            runId,
+            nodeId: node.id,
+            logicalEffectKey:
+              effect.logicalEffectKey ||
+              computeLogicalEffectKey({
+                runId,
+                nodeRunId: effect.nodeRunId,
+                action: effect.action,
+              }),
+            credential,
+            transportMode: 'live',
+            policy: {
+              fixtureModeEnabled: this.config.connectorFixtureModeEnabled,
+              allowLiveWrites: false,
+              httpAllowedHosts: this.config.httpConnectorAllowedHosts,
+              httpAllowedPorts: this.config.httpConnectorAllowedPorts,
+              requestTimeoutMs: 5000,
+            },
+            signal: AbortSignal.timeout(5000),
+            refContext: { input: safeInput, prev: {}, nodes: allOutputs },
+          });
+          reconciliationStatus = result.status;
+          externalRef = result.externalRef;
+          outcome = result.output;
+          note = result.note.slice(0, 240);
+        } catch (err) {
+          note =
+            err instanceof Error
+              ? err.message.slice(0, 240)
+              : 'Read-only reconciliation probe failed.';
+        }
+      } else if (effect.transportMode === 'fixture') {
+        note =
+          'Effect executed in isolated fixture mode; manual API read-only check verified durable ledger state without contacting any external provider.';
+      }
+    }
+
+    const updated = await db.$transaction(async (tx) => {
+      await this.assertExecutePermissionInTx(tx, workspaceId, actorUserId);
+
+      const locked = await lockWorkflowRunForUpdate(tx, workspaceId, runId);
+      if (!locked) {
+        throw new NotFoundException('Workflow run not found.');
+      }
+
+      const now = await getDbNow(tx);
+      const current = await tx.effect.findFirst({
+        where: { id: effectId, workspaceId, runId },
+      });
+      if (!current) {
+        throw new NotFoundException('External effect not found.');
+      }
+
+      const existingLog = Array.isArray(current.reconciliationLog)
+        ? [...current.reconciliationLog]
+        : [];
+      existingLog.push({
+        at: now.toISOString(),
+        source: 'manual_api',
+        status: reconciliationStatus,
+        externalRef: externalRef ?? null,
+        note,
+      });
+
+      const confirmInFlight =
+        current.status === 'IN_FLIGHT' && reconciliationStatus === 'confirmed';
+
+      const saved = await tx.effect.update({
+        where: { id: current.id },
+        data: {
+          reconciliationCount: { increment: 1 },
+          reconciliationLog: existingLog as Prisma.InputJsonValue,
+          ...(confirmInFlight
+            ? {
+                status: 'CONFIRMED',
+                externalRef: externalRef ?? current.externalRef,
+                ...(outcome ? { outcome: outcome as Prisma.InputJsonValue } : {}),
+                resolvedAt: now,
+              }
+            : {}),
+        },
+      });
+
+      await appendExecutionEvents(tx, workspaceId, runId, [
+        {
+          type: 'effect.reconciled',
+          payload: {
+            effectId: current.id,
+            logicalEffectKey: current.logicalEffectKey,
+            reconciliationStatus,
+            source: 'manual_api',
+            note,
+          },
+        },
+      ]);
+
+      await this.auditService.record(tx, {
+        workspaceId,
+        actorUserId,
+        action: 'effect.reconciled',
+        resourceType: 'effect',
+        resourceId: current.id,
+        metadata: {
+          runId,
+          logicalEffectKey: current.logicalEffectKey,
+          reconciliationStatus,
+          transportMode: current.transportMode,
+        },
+      });
+
+      return saved;
+    });
+
+    return {
+      effect: toEffectSummary(updated),
+      reconciliationStatus,
+      note,
     };
   }
 

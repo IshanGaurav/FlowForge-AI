@@ -1,14 +1,27 @@
 import type { Queue } from 'bullmq';
 import {
+  CredentialMetadataSchema,
+  WorkflowDefinitionSchema,
   buildWorkflowNodeJobId,
+  type EdgeRunState,
+  type NodeRunStatus,
   type WorkflowDefinition,
   type WorkflowNodeJobPayload,
   type WorkflowRunStatus,
 } from '@flowforge/contracts';
 import {
+  createDefaultConnectorRegistry,
+  type ConnectorPolicy,
+  type ConnectorRegistry,
+  type CredentialCipher,
+  type ReconciliationResult,
+  type ResolvedCredential,
+} from '@flowforge/connectors';
+import {
   appendExecutionEvents,
   getDbNow,
   lockWorkflowRunForUpdate,
+  type Prisma,
   type PrismaClient,
 } from '@flowforge/database';
 import {
@@ -16,6 +29,7 @@ import {
   evaluateRetryDecision,
   evaluateWorkflowRunFinalStatus,
   planFailureStop,
+  resolveAfterNodeSuccess,
   type RetryPolicyConfig,
 } from '@flowforge/engine';
 import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
@@ -24,6 +38,9 @@ export interface RecoveryReconcilerOptions {
   readonly prisma: PrismaClient;
   readonly queue: Queue<WorkflowNodeJobPayload>;
   readonly logger: Logger;
+  readonly connectorRegistry?: ConnectorRegistry;
+  readonly credentialCipher?: CredentialCipher | null;
+  readonly connectorPolicy?: ConnectorPolicy;
   readonly reconcileGraceMs?: number;
   readonly defaultMaxAttempts?: number;
   readonly retryPolicy?: RetryPolicyConfig;
@@ -66,6 +83,9 @@ export class RecoveryReconciler {
   private readonly prisma: PrismaClient;
   private readonly queue: Queue<WorkflowNodeJobPayload>;
   private readonly logger: Logger;
+  private readonly connectorRegistry: ConnectorRegistry;
+  private readonly credentialCipher: CredentialCipher | null;
+  private readonly connectorPolicy: ConnectorPolicy;
   private readonly reconcileGraceMs: number;
   private readonly defaultMaxAttempts: number;
   private readonly retryPolicy: RetryPolicyConfig;
@@ -75,6 +95,15 @@ export class RecoveryReconciler {
     this.prisma = options.prisma;
     this.queue = options.queue;
     this.logger = options.logger;
+    this.connectorRegistry = options.connectorRegistry ?? createDefaultConnectorRegistry();
+    this.credentialCipher = options.credentialCipher ?? null;
+    this.connectorPolicy = options.connectorPolicy ?? {
+      fixtureModeEnabled: true,
+      allowLiveWrites: false,
+      httpAllowedHosts: [],
+      httpAllowedPorts: [443],
+      requestTimeoutMs: 5_000,
+    };
     this.reconcileGraceMs = options.reconcileGraceMs ?? 15_000;
     this.defaultMaxAttempts = options.defaultMaxAttempts ?? DEFAULT_RETRY_POLICY.maxAttempts;
     this.retryPolicy = options.retryPolicy ?? DEFAULT_RETRY_POLICY;
@@ -280,6 +309,142 @@ export class RecoveryReconciler {
 
     let recovered = 0;
     for (const candidate of candidates) {
+      // Check OUTSIDE any DB transaction whether this expired node has an IN_FLIGHT external effect.
+      // Read-only reconciliation calls must never hold PostgreSQL row locks.
+      const inFlightEffect = await this.prisma.effect.findFirst({
+        where: {
+          workspaceId: candidate.workspace_id,
+          runId: candidate.run_id,
+          nodeRunId: candidate.id,
+          status: 'IN_FLIGHT',
+        },
+        include: {
+          run: {
+            select: {
+              input: true,
+              workflowVersion: { select: { definition: true } },
+              nodeRuns: { select: { nodeId: true, status: true, output: true } },
+            },
+          },
+          nodeRun: { select: { nodeId: true, nodeType: true, fenceToken: true } },
+        },
+      });
+
+      let externalReconciliation: {
+        effectId: string;
+        capturedFenceToken: bigint;
+        result: ReconciliationResult;
+      } | null = null;
+
+      if (inFlightEffect) {
+        let reconResult: ReconciliationResult = {
+          status: 'uncertain',
+          note: 'Connector does not expose read-only reconciliation for this effect.',
+        };
+
+        const parsedDef = WorkflowDefinitionSchema.safeParse(
+          inFlightEffect.run.workflowVersion.definition,
+        );
+        const nodeDef = parsedDef.success
+          ? parsedDef.data.nodes.find((n) => n.id === inFlightEffect.nodeRun.nodeId)
+          : undefined;
+        const connector = nodeDef
+          ? this.connectorRegistry.get(nodeDef.type as Parameters<ConnectorRegistry['get']>[0])
+          : undefined;
+
+        if (connector?.reconcile && nodeDef) {
+          const cfg = (nodeDef.config ?? {}) as Record<string, unknown>;
+          let credential: ResolvedCredential | undefined;
+          const credRef =
+            typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+              ? cfg.credentialRef.trim()
+              : null;
+
+          if (credRef) {
+            const credRow = await this.prisma.credential.findFirst({
+              where: { id: credRef, workspaceId: candidate.workspace_id, revokedAt: null },
+            });
+            if (credRow && this.credentialCipher) {
+              try {
+                const secret = this.credentialCipher.decryptSecret(
+                  {
+                    ciphertext: Buffer.from(credRow.ciphertext),
+                    nonce: Buffer.from(credRow.nonce),
+                    authTag: Buffer.from(credRow.authTag),
+                    keyVersion: credRow.keyVersion,
+                  },
+                  {
+                    workspaceId: candidate.workspace_id,
+                    credentialId: credRow.id,
+                    type: credRow.type,
+                  },
+                );
+                const metaParsed = CredentialMetadataSchema.safeParse(credRow.metadata ?? {});
+                credential = {
+                  id: credRow.id,
+                  workspaceId: candidate.workspace_id,
+                  type: credRow.type,
+                  label: credRow.label,
+                  isFixture: credRow.isFixture,
+                  metadata: metaParsed.success ? metaParsed.data : {},
+                  secret,
+                };
+              } catch {
+                reconResult = {
+                  status: 'uncertain',
+                  note: 'Unable to decrypt credential during read-only reconciliation.',
+                };
+              }
+            }
+          }
+
+          if (!credRef || credential) {
+            const allNodeOutputs: Record<string, Record<string, unknown>> = {};
+            for (const nr of inFlightEffect.run.nodeRuns) {
+              if (
+                nr.status === 'SUCCEEDED' &&
+                nr.output !== null &&
+                typeof nr.output === 'object' &&
+                !Array.isArray(nr.output)
+              ) {
+                allNodeOutputs[nr.nodeId] = nr.output as Record<string, unknown>;
+              }
+            }
+            const safeInput =
+              inFlightEffect.run.input !== null &&
+              typeof inFlightEffect.run.input === 'object' &&
+              !Array.isArray(inFlightEffect.run.input)
+                ? (inFlightEffect.run.input as Record<string, unknown>)
+                : {};
+
+            try {
+              reconResult = await connector.reconcile(cfg, {
+                workspaceId: candidate.workspace_id,
+                runId: candidate.run_id,
+                nodeId: nodeDef.id,
+                logicalEffectKey: inFlightEffect.logicalEffectKey,
+                credential,
+                transportMode: inFlightEffect.transportMode === 'live' ? 'live' : 'fixture',
+                policy: this.connectorPolicy,
+                signal: AbortSignal.timeout(this.connectorPolicy.requestTimeoutMs),
+                refContext: { input: safeInput, prev: {}, nodes: allNodeOutputs },
+              });
+            } catch (err) {
+              reconResult = {
+                status: 'uncertain',
+                note: sanitizeErrorMessage(err).slice(0, 240),
+              };
+            }
+          }
+        }
+
+        externalReconciliation = {
+          effectId: inFlightEffect.id,
+          capturedFenceToken: inFlightEffect.nodeRun.fenceToken,
+          result: reconResult,
+        };
+      }
+
       const didRecover = await this.prisma.$transaction(async (tx) => {
         const locked = await lockWorkflowRunForUpdate(tx, candidate.workspace_id, candidate.run_id);
         if (!locked) {
@@ -305,6 +470,336 @@ export class RecoveryReconciler {
           node.leaseUntil.getTime() > now.getTime()
         ) {
           return false;
+        }
+
+        // If we performed an external effect reconciliation check, re-verify the fence token
+        // and IN_FLIGHT status under the lock before applying the outcome.
+        if (externalReconciliation) {
+          if (node.fenceToken !== externalReconciliation.capturedFenceToken) {
+            return false;
+          }
+          const effect = await tx.effect.findFirst({
+            where: {
+              id: externalReconciliation.effectId,
+              workspaceId: candidate.workspace_id,
+              runId: run.id,
+              status: 'IN_FLIGHT',
+            },
+          });
+          if (!effect) {
+            return false;
+          }
+
+          await tx.nodeAttempt.updateMany({
+            where: {
+              nodeRunId: node.id,
+              fenceToken: node.fenceToken,
+              status: 'RUNNING',
+            },
+            data: {
+              status: 'LEASE_LOST',
+              errorClass: 'LEASE_LOST',
+              errorCode: 'WORKER_LEASE_EXPIRED',
+              errorMessage: 'Worker lease expired during external side-effect execution.',
+              completedAt: now,
+            },
+          });
+
+          const existingLog = Array.isArray(effect.reconciliationLog)
+            ? [...effect.reconciliationLog]
+            : [];
+          existingLog.push({
+            at: now.toISOString(),
+            source: 'scheduler_lease_recovery',
+            status: externalReconciliation.result.status,
+            externalRef: externalReconciliation.result.externalRef ?? null,
+            note: externalReconciliation.result.note.slice(0, 240),
+          });
+
+          const reconEvents: Array<{ type: string; payload: Record<string, unknown> }> = [
+            {
+              type: 'node.lease_lost',
+              payload: {
+                nodeId: node.nodeId,
+                nodeRunId: node.id,
+                fenceToken: node.fenceToken.toString(),
+                previousWorkerId: node.leaseOwner,
+                attemptCount: node.attemptCount,
+              },
+            },
+          ];
+
+          if (externalReconciliation.result.status === 'confirmed') {
+            const confirmedOutput = externalReconciliation.result.output ?? {
+              reconciled: true,
+              externalRef: externalReconciliation.result.externalRef ?? null,
+            };
+
+            await tx.effect.update({
+              where: { id: effect.id },
+              data: {
+                status: 'CONFIRMED',
+                externalRef: externalReconciliation.result.externalRef ?? effect.externalRef,
+                outcome: confirmedOutput as Prisma.InputJsonValue,
+                resolvedAt: now,
+                reconciliationCount: { increment: 1 },
+                reconciliationLog: existingLog as Prisma.InputJsonValue,
+              },
+            });
+
+            await tx.nodeRun.update({
+              where: { id: node.id },
+              data: {
+                status: 'SUCCEEDED',
+                output: confirmedOutput as Prisma.InputJsonValue,
+                leaseOwner: null,
+                leaseUntil: null,
+                fenceToken: { increment: 1n },
+                errorClass: null,
+                errorCode: null,
+                errorMessage: null,
+                completedAt: now,
+              },
+            });
+
+            reconEvents.push(
+              {
+                type: 'effect.reconciled_confirmed',
+                payload: {
+                  effectId: effect.id,
+                  nodeId: node.nodeId,
+                  logicalEffectKey: effect.logicalEffectKey,
+                  externalRef: externalReconciliation.result.externalRef ?? null,
+                },
+              },
+              {
+                type: 'node.succeeded',
+                payload: {
+                  nodeId: node.nodeId,
+                  nodeRunId: node.id,
+                  reconciled: true,
+                  activePorts: ['default'],
+                },
+              },
+            );
+
+            const [allNodes, allEdges] = await Promise.all([
+              tx.nodeRun.findMany({
+                where: { runId: run.id },
+                select: { id: true, nodeId: true, status: true, dispatchGeneration: true },
+              }),
+              tx.edgeRun.findMany({
+                where: { runId: run.id },
+                select: { fromNodeId: true, toNodeId: true, port: true, state: true },
+              }),
+            ]);
+
+            const resolution = resolveAfterNodeSuccess({
+              nodes: allNodes.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
+              edges: allEdges.map((e) => ({
+                fromNodeId: e.fromNodeId,
+                toNodeId: e.toNodeId,
+                port: e.port,
+                state: e.state as EdgeRunState,
+              })),
+              completedNodeId: node.nodeId,
+              activePorts: ['default'],
+              runStopActive: run.stopReason !== null,
+            });
+
+            for (const edgeUpdate of resolution.edgeUpdates) {
+              await tx.edgeRun.updateMany({
+                where: {
+                  runId: run.id,
+                  fromNodeId: edgeUpdate.fromNodeId,
+                  toNodeId: edgeUpdate.toNodeId,
+                  port: edgeUpdate.port,
+                },
+                data: { state: edgeUpdate.state, resolvedAt: now },
+              });
+            }
+
+            const nodeByLogicalId = new Map(allNodes.map((n) => [n.nodeId, n]));
+            for (const skippedId of resolution.newlySkippedNodeIds) {
+              const target = nodeByLogicalId.get(skippedId);
+              if (!target) continue;
+              await tx.nodeRun.update({
+                where: { id: target.id },
+                data: { status: 'SKIPPED', completedAt: now },
+              });
+              reconEvents.push({
+                type: 'node.skipped',
+                payload: { nodeId: skippedId, nodeRunId: target.id },
+              });
+            }
+            for (const cancelledId of resolution.newlyCancelledNodeIds) {
+              const target = nodeByLogicalId.get(cancelledId);
+              if (!target) continue;
+              await tx.nodeRun.update({
+                where: { id: target.id },
+                data: { status: 'CANCELLED', completedAt: now },
+              });
+              reconEvents.push({
+                type: 'node.cancelled',
+                payload: { nodeId: cancelledId, nodeRunId: target.id, reason: 'run_stopping' },
+              });
+            }
+            for (const readyId of resolution.newlyReadyNodeIds) {
+              const target = nodeByLogicalId.get(readyId);
+              if (!target) continue;
+              await tx.nodeRun.update({ where: { id: target.id }, data: { status: 'READY' } });
+              await tx.outbox.create({
+                data: {
+                  workspaceId: candidate.workspace_id,
+                  runId: run.id,
+                  nodeRunId: target.id,
+                  kind: 'DISPATCH_NODE',
+                  dispatchGeneration: target.dispatchGeneration,
+                  status: 'PENDING',
+                  availableAt: now,
+                },
+              });
+              reconEvents.push({
+                type: 'node.ready',
+                payload: {
+                  nodeId: readyId,
+                  nodeRunId: target.id,
+                  dispatchGeneration: target.dispatchGeneration,
+                },
+              });
+            }
+
+            const finalNodes = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { status: true },
+            });
+            const finalStatus = evaluateWorkflowRunFinalStatus({
+              currentRunStatus: run.status as WorkflowRunStatus,
+              stopReason: run.stopReason,
+              nodeStatuses: finalNodes.map((n) => n.status),
+            });
+            if (finalStatus) {
+              await tx.workflowRun.update({
+                where: { id: run.id },
+                data: { status: finalStatus, completedAt: now },
+              });
+              reconEvents.push({
+                type: `run.${finalStatus.toLowerCase()}`,
+                payload: { runId: run.id, reconciled: true },
+              });
+            }
+
+            await appendExecutionEvents(tx, candidate.workspace_id, run.id, reconEvents);
+            return true;
+          }
+
+          if (externalReconciliation.result.status === 'uncertain') {
+            await tx.effect.update({
+              where: { id: effect.id },
+              data: {
+                status: 'NEEDS_REVIEW',
+                errorCode: 'EFFECT_OUTCOME_UNCERTAIN',
+                errorMessage: externalReconciliation.result.note.slice(0, 500),
+                reconciliationCount: { increment: 1 },
+                reconciliationLog: existingLog as Prisma.InputJsonValue,
+              },
+            });
+            await tx.nodeRun.update({
+              where: { id: node.id },
+              data: {
+                status: 'NEEDS_REVIEW',
+                leaseOwner: null,
+                leaseUntil: null,
+                fenceToken: { increment: 1n },
+                errorClass: 'UNKNOWN_UNSAFE',
+                errorCode: 'EFFECT_OUTCOME_UNCERTAIN',
+                errorMessage: externalReconciliation.result.note.slice(0, 500),
+                completedAt: now,
+              },
+            });
+
+            const stopReason = 'EFFECT_NEEDS_REVIEW';
+            await tx.workflowRun.update({
+              where: { id: run.id },
+              data: {
+                stopReason,
+                errorCode: 'EFFECT_OUTCOME_UNCERTAIN',
+                errorMessage: `Node "${node.nodeId}" effect outcome could not be confirmed safely; manual review required.`,
+              },
+            });
+
+            const siblingNodes = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { nodeId: true, status: true },
+            });
+            const toCancel = planFailureStop(
+              siblingNodes.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
+            );
+            if (toCancel.length > 0) {
+              await tx.nodeRun.updateMany({
+                where: { runId: run.id, nodeId: { in: toCancel } },
+                data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
+              });
+            }
+
+            reconEvents.push(
+              {
+                type: 'effect.needs_review',
+                payload: {
+                  effectId: effect.id,
+                  nodeId: node.nodeId,
+                  logicalEffectKey: effect.logicalEffectKey,
+                  note: externalReconciliation.result.note.slice(0, 240),
+                },
+              },
+              {
+                type: 'node.needs_review',
+                payload: {
+                  nodeId: node.nodeId,
+                  nodeRunId: node.id,
+                  errorCode: 'EFFECT_OUTCOME_UNCERTAIN',
+                  cancelledNodeIds: toCancel,
+                },
+              },
+            );
+
+            const finalNodes = await tx.nodeRun.findMany({
+              where: { runId: run.id },
+              select: { status: true },
+            });
+            const finalStatus = evaluateWorkflowRunFinalStatus({
+              currentRunStatus: run.status as WorkflowRunStatus,
+              stopReason,
+              nodeStatuses: finalNodes.map((n) => n.status),
+            });
+            if (finalStatus) {
+              await tx.workflowRun.update({
+                where: { id: run.id },
+                data: { status: finalStatus, completedAt: now },
+              });
+              reconEvents.push({
+                type: `run.${finalStatus.toLowerCase()}`,
+                payload: { reason: stopReason, errorCode: 'EFFECT_OUTCOME_UNCERTAIN' },
+              });
+            }
+
+            await appendExecutionEvents(tx, candidate.workspace_id, run.id, reconEvents);
+            return true;
+          }
+
+          // 'not_found' -> confirmed absent externally; mark DEFINITELY_FAILED and fall through
+          // to normal retry-budget evaluation below.
+          await tx.effect.update({
+            where: { id: effect.id },
+            data: {
+              status: 'DEFINITELY_FAILED',
+              errorCode: 'EFFECT_NOT_FOUND_ON_RECONCILE',
+              errorMessage: externalReconciliation.result.note.slice(0, 500),
+              resolvedAt: now,
+              reconciliationCount: { increment: 1 },
+              reconciliationLog: existingLog as Prisma.InputJsonValue,
+            },
+          });
         }
 
         // Record the lost attempt preserving full attempt history.

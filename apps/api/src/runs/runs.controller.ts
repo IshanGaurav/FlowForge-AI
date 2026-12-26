@@ -21,11 +21,13 @@ import {
   ListRunEventsQuerySchema,
   ListWorkflowRunsQuerySchema,
   RerunWorkflowRunRequestSchema,
+  UuidSchema,
   WorkflowIdSchema,
   WorkflowRunIdSchema,
   type CreateWorkflowRunResponse,
   type ListRunEventsResponse,
   type ListWorkflowRunsResponse,
+  type ReconcileEffectResponse,
   type WorkflowRunDetail,
   type WorkflowRunSummary,
 } from '@flowforge/contracts';
@@ -217,6 +219,28 @@ export class RunsController {
       req.auth!.userId,
       parsedBody,
       idempotencyKey,
+    );
+  }
+
+  @Post('runs/:rid/effects/:eid/reconcile')
+  @UseGuards(CsrfGuard, WorkspacePermissionGuard)
+  @RequirePermission('workflows:execute')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Perform a read-only reconciliation check on an IN_FLIGHT or NEEDS_REVIEW effect',
+  })
+  async reconcileEffect(
+    @Param('rid') rid: string,
+    @Param('eid') eid: string,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<ReconcileEffectResponse> {
+    const runId = parseZodInput(WorkflowRunIdSchema, rid, 'Invalid workflow run ID');
+    const effectId = parseZodInput(UuidSchema, eid, 'Invalid effect ID');
+    return this.runsService.reconcileEffectReadOnly(
+      req.workspaceMembership!.workspaceId,
+      runId,
+      effectId,
+      req.auth!.userId,
     );
   }
 }

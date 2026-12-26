@@ -19,7 +19,9 @@ describe('SchedulerRuntime (unit)', () => {
     expect(runningStatus.state).toBe('running');
     expect(runningStatus.startedAt).not.toBeNull();
     expect(runningStatus.capabilitiesImplemented).toContain('transactional-outbox-dispatch');
-    expect(runningStatus.plannedCapabilities).toContain('scheduled-workflow-triggers');
+    expect(runningStatus.capabilitiesImplemented).toContain('scheduled-workflow-triggers');
+    expect(runningStatus.capabilitiesImplemented).toContain('external-effect-reconciliation');
+    expect(runningStatus.plannedCapabilities).toContain('human-approval-timeouts');
 
     await runtime.stop();
     expect(runtime.getStatus().state).toBe('stopped');

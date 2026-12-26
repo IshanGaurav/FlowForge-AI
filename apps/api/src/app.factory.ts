@@ -1,4 +1,5 @@
 import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
@@ -8,6 +9,11 @@ import { RequestLoggingInterceptor } from './common/interceptors/request-logging
 import type { ApiConfig } from './config/env';
 
 export function configureApiApp(app: INestApplication, config: ApiConfig, logger: Logger): void {
+  // Reject oversized JSON bodies (> 256 KiB) before JSON.parse while preserving rawBody support.
+  const expressApp = app as Partial<NestExpressApplication>;
+  if (typeof expressApp.useBodyParser === 'function') {
+    expressApp.useBodyParser('json', { limit: 262_144 });
+  }
   app.setGlobalPrefix('api/v1');
   app.use(helmet());
   app.use(cookieParser());
@@ -52,14 +58,21 @@ export function configureApiApp(app: INestApplication, config: ApiConfig, logger
   const swaggerConfig = new DocumentBuilder()
     .setTitle('FlowForge AI API')
     .setDescription(
-      'FlowForge AI Phase 3 API: Authentication, Sessions, CSRF, Multi-Tenancy, RBAC, Workflow Management, and DAG Validation.',
+      'FlowForge AI Phase 6 API: Auth, Multi-Tenancy, RBAC, Visual Workflows, Durable Execution Engine, SSE Streaming, Encrypted Credential Vault, Signed Webhooks, Scheduled Triggers, and External Effect Reconciliation.',
     )
-    .setVersion('0.2.0')
+    .setVersion('0.6.0')
     .addTag('Health', 'Process liveness and dependency readiness endpoints')
     .addTag('Auth', 'Account registration, login, logout, and session introspection')
     .addTag('Workspaces', 'Multi-tenant workspace management')
     .addTag('Members', 'Workspace membership and RBAC role management')
-    .addTag('Workflows', 'Workflow drafts, DAG validation, and immutable version publishing')
+    .addTag('Workflows', 'Workflow drafts, DAG validation, templates, and immutable publishing')
+    .addTag('Credentials', 'Encrypted write-only workspace credential management')
+    .addTag('Triggers', 'Webhook and UTC cron schedule triggers bound to published versions')
+    .addTag('Webhooks', 'Cryptographically authenticated public webhook ingestion')
+    .addTag(
+      'Executions',
+      'Durable runs, SSE streaming, cancellation, rerun, and effect reconciliation',
+    )
     .addCookieAuth(config.sessionCookieName)
     .build();
 

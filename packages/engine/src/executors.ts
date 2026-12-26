@@ -108,6 +108,67 @@ const manualTriggerExecutor: NodeExecutor = {
   },
 };
 
+const webhookTriggerExecutor: NodeExecutor = {
+  kind: 'webhookTrigger',
+  async execute(ctx, rawConfig) {
+    throwIfAborted(ctx.signal);
+    const config = rawConfig as { source?: string; event?: string };
+    return {
+      output: {
+        trigger: 'webhook',
+        source: config.source ?? 'github',
+        event: config.event ?? null,
+        input: ctx.runInput,
+      },
+      activePorts: ['default'],
+    };
+  },
+};
+
+const scheduleTriggerExecutor: NodeExecutor = {
+  kind: 'scheduleTrigger',
+  async execute(ctx, rawConfig) {
+    throwIfAborted(ctx.signal);
+    const config = rawConfig as { cron?: string; timeZone?: string };
+    return {
+      output: {
+        trigger: 'schedule',
+        cron: config.cron ?? null,
+        timeZone: config.timeZone ?? 'UTC',
+        input: ctx.runInput,
+      },
+      activePorts: ['default'],
+    };
+  },
+};
+
+/**
+ * Safe template interpolation replacing `{{path.to.value}}` placeholders using
+ * `resolveSafeDataPath` with strict prototype-pollution rejection and NO `eval`.
+ */
+export function interpolateSafeTemplate(
+  template: string,
+  context: DataReferenceContext,
+  maxLength = 4000,
+): string {
+  const rendered = template.replace(/\{\{\s*([a-zA-Z0-9_.$[\]-]{1,128})\s*\}\}/g, (_m, raw) => {
+    const path = String(raw).startsWith('$') ? String(raw).slice(1) : String(raw);
+    const resolved = resolveSafeDataPath(context, path);
+    if (!resolved.found || resolved.value === null || resolved.value === undefined) {
+      return '';
+    }
+    if (typeof resolved.value === 'object') {
+      try {
+        return JSON.stringify(resolved.value).slice(0, 512);
+      } catch {
+        return '';
+      }
+    }
+    return String(resolved.value);
+  });
+  return rendered.length > maxLength ? rendered.slice(0, maxLength) : rendered;
+}
+
 const transformExecutor: NodeExecutor = {
   kind: 'transform',
   async execute(ctx, rawConfig) {
@@ -305,6 +366,8 @@ export class NodeExecutorRegistry {
 export function createDefaultNodeExecutorRegistry(): NodeExecutorRegistry {
   return new NodeExecutorRegistry()
     .register(manualTriggerExecutor)
+    .register(webhookTriggerExecutor)
+    .register(scheduleTriggerExecutor)
     .register(transformExecutor)
     .register(conditionExecutor)
     .register(joinExecutor)

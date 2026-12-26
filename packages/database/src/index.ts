@@ -9,6 +9,9 @@ export {
   OutboxStatus,
   TriggerKind,
   ExecutionErrorClass,
+  CredentialType,
+  EffectStatus,
+  WebhookDeliveryStatus,
 } from './generated/prisma/client';
 export type {
   User,
@@ -24,6 +27,10 @@ export type {
   NodeAttempt,
   Outbox,
   ExecutionEvent,
+  Credential,
+  Trigger,
+  WebhookDelivery,
+  Effect,
 } from './generated/prisma/client';
 export {
   createPrismaClient,
@@ -40,6 +47,12 @@ export {
   sanitizeErrorMessage,
   type ExecutionEventDraft,
 } from './execution-helpers';
+export {
+  createWorkflowRunInTx,
+  type InitialNodeRunSpec,
+  type InitialEdgeRunSpec,
+  type CreateWorkflowRunInTxParams,
+} from './run-initializer';
 export { loadDatabaseEnv } from './env';
 export {
   UNUSABLE_PASSWORD_HASH_SENTINEL,

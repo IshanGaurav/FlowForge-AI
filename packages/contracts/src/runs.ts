@@ -3,6 +3,7 @@ import { NodeRunStatusSchema, NodeTypeSchema, WorkflowRunStatusSchema } from './
 import { UuidSchema } from './identifiers';
 import { PaginationMetaSchema } from './api';
 import { WorkflowLayoutSchema } from './workflows';
+import { EffectSummarySchema } from './triggers';
 
 export const WORKFLOW_EXECUTION_QUEUE_NAME = 'flowforge-workflow-nodes' as const;
 
@@ -109,6 +110,10 @@ export const WorkflowRunSummarySchema = z.object({
   workflowVersionNumber: z.number().int().positive(),
   initiatedByUserId: UuidSchema.nullable(),
   triggerType: TriggerKindSchema,
+  triggerId: UuidSchema.nullable().optional(),
+  triggerOccurrenceKey: z.string().nullable().optional(),
+  webhookDeliveryId: UuidSchema.nullable().optional(),
+  actorType: z.string().optional(),
   status: WorkflowRunStatusSchema,
   idempotencyKey: z.string().nullable(),
   parentRunId: UuidSchema.nullable(),
@@ -174,6 +179,7 @@ export const WorkflowRunDetailSchema = WorkflowRunSummarySchema.extend({
   workflowVersionLayout: WorkflowLayoutSchema.nullable(),
   nodeRuns: z.array(NodeRunSummarySchema),
   edgeRuns: z.array(EdgeRunSummarySchema),
+  effects: z.array(EffectSummarySchema).default([]),
 });
 
 export const CreateWorkflowRunResponseSchema = z.object({

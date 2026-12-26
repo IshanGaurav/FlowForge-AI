@@ -240,6 +240,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@flowforge/connectors':
+        specifier: workspace:*
+        version: link:../../packages/connectors
       '@flowforge/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -307,6 +310,9 @@ importers:
 
   apps/scheduler:
     dependencies:
+      '@flowforge/connectors':
+        specifier: workspace:*
+        version: link:../../packages/connectors
       '@flowforge/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -384,6 +390,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@flowforge/connectors':
+        specifier: workspace:*
+        version: link:../../packages/connectors
       '@flowforge/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -424,6 +433,15 @@ importers:
       '@flowforge/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@flowforge/engine':
+        specifier: workspace:*
+        version: link:../engine
+      '@flowforge/telemetry':
+        specifier: workspace:*
+        version: link:../telemetry
+      ipaddr.js:
+        specifier: 2.2.0
+        version: 2.2.0
 
   packages/contracts:
     dependencies:
@@ -464,6 +482,9 @@ importers:
       '@flowforge/contracts':
         specifier: workspace:*
         version: link:../contracts
+      cron-parser:
+        specifier: 5.10.7
+        version: 5.10.7
 
   packages/telemetry:
     dependencies:
@@ -2637,6 +2658,10 @@ packages:
   ipaddr.js@1.9.1:
     resolution: {integrity: sha512-0KI/607xoxSToH7GjN1FfSbLoU0+btTicjsQSWQlh/hZykN8KpmMf7uYwPW3R+akZ6R/w18ZlXSHBYXiYUPO3g==}
     engines: {node: '>= 0.10'}
+
+  ipaddr.js@2.2.0:
+    resolution: {integrity: sha512-Ag3wB2o37wslZS19hZqorUnrnzSkpOVy+IiiDEiTqNubEYpYuHWIf6K4psgN2ZWKExS4xhVCrRVfb/wfW8fWJA==}
+    engines: {node: '>= 10'}
 
   is-extglob@2.1.1:
     resolution: {integrity: sha512-SbKbANkN603Vi4jEZv49LeVJMn4yGwsbzZworEoyEiutsN3nJYdbO36zfhGJ6QEDpOZIFkDtnq5JRxmvl3jsoQ==}
@@ -5607,6 +5632,8 @@ snapshots:
       - supports-color
 
   ipaddr.js@1.9.1: {}
+
+  ipaddr.js@2.2.0: {}
 
   is-extglob@2.1.1: {}
 

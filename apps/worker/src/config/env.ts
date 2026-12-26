@@ -38,6 +38,25 @@ export const WorkerEnvSchema = z.object({
   WORKER_DEFAULT_NODE_TIMEOUT_MS: z.coerce.number().int().min(100).max(300000).default(15000),
   WORKER_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(3),
   SMOKE_TEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(60000).default(10000),
+  CREDENTIAL_ENCRYPTION_KEY_VERSION: z.string().trim().min(1).max(32).default('v1'),
+  CREDENTIAL_ENCRYPTION_KEYS: z.string().trim().default(''),
+  CONNECTOR_FIXTURE_MODE_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  CONNECTOR_LIVE_WRITES_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  HTTP_CONNECTOR_ALLOWED_HOSTS: z.string().trim().default(''),
+  HTTP_CONNECTOR_ALLOWED_PORTS: z.string().trim().default('443'),
+  CONNECTOR_MAX_REQUESTS_PER_WORKSPACE_PER_MIN: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(10000)
+    .default(60),
+  CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN: z.coerce.number().int().min(1).max(100000).default(300),
 });
 
 export interface WorkerConfig {
@@ -53,6 +72,14 @@ export interface WorkerConfig {
   readonly defaultNodeTimeoutMs: number;
   readonly maxAttempts: number;
   readonly smokeTestTimeoutMs: number;
+  readonly credentialEncryptionKeyVersion: string;
+  readonly credentialEncryptionKeys: string;
+  readonly connectorFixtureModeEnabled: boolean;
+  readonly connectorLiveWritesEnabled: boolean;
+  readonly httpConnectorAllowedHosts: readonly string[];
+  readonly httpConnectorAllowedPorts: readonly number[];
+  readonly connectorMaxRequestsPerWorkspacePerMin: number;
+  readonly connectorMaxRequestsGlobalPerMin: number;
 }
 
 export function loadWorkerEnv(
@@ -72,5 +99,17 @@ export function loadWorkerEnv(
     defaultNodeTimeoutMs: parsed.WORKER_DEFAULT_NODE_TIMEOUT_MS,
     maxAttempts: parsed.WORKER_MAX_ATTEMPTS,
     smokeTestTimeoutMs: parsed.SMOKE_TEST_TIMEOUT_MS,
+    credentialEncryptionKeyVersion: parsed.CREDENTIAL_ENCRYPTION_KEY_VERSION,
+    credentialEncryptionKeys: parsed.CREDENTIAL_ENCRYPTION_KEYS,
+    connectorFixtureModeEnabled: parsed.CONNECTOR_FIXTURE_MODE_ENABLED,
+    connectorLiveWritesEnabled: parsed.CONNECTOR_LIVE_WRITES_ENABLED,
+    httpConnectorAllowedHosts: parsed.HTTP_CONNECTOR_ALLOWED_HOSTS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    httpConnectorAllowedPorts: parsed.HTTP_CONNECTOR_ALLOWED_PORTS.split(',')
+      .map((s) => Number(s.trim()))
+      .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535),
+    connectorMaxRequestsPerWorkspacePerMin: parsed.CONNECTOR_MAX_REQUESTS_PER_WORKSPACE_PER_MIN,
+    connectorMaxRequestsGlobalPerMin: parsed.CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN,
   };
 }
