@@ -33,6 +33,31 @@ interface AuthContextValue {
   readonly can: (permission: WorkspacePermission) => boolean;
 }
 
+const ACTIVE_WORKSPACE_STORAGE_KEY = 'ff_active_workspace_id';
+
+function readStoredWorkspaceId(): string | null {
+  try {
+    return typeof window !== 'undefined'
+      ? window.localStorage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWorkspaceId(workspaceId: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (workspaceId) {
+      window.localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, workspaceId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors safely.
+  }
+}
+
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -49,14 +74,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspaces(session.workspaces);
     setCsrfToken(session.csrfToken);
     setSessionExpired(false);
+
+    // Always validate any locally remembered non-sensitive workspace ID against authorized memberships.
+    const storedWorkspaceId = readStoredWorkspaceId();
     setActiveWorkspaceIdState((prev) => {
       if (preferredWorkspaceId && session.workspaces.some((w) => w.id === preferredWorkspaceId)) {
+        writeStoredWorkspaceId(preferredWorkspaceId);
         return preferredWorkspaceId;
       }
       if (prev && session.workspaces.some((w) => w.id === prev)) {
+        writeStoredWorkspaceId(prev);
         return prev;
       }
-      return session.workspaces[0]?.id ?? null;
+      if (storedWorkspaceId && session.workspaces.some((w) => w.id === storedWorkspaceId)) {
+        return storedWorkspaceId;
+      }
+      const fallback = session.workspaces[0]?.id ?? null;
+      writeStoredWorkspaceId(fallback);
+      return fallback;
     });
   }, []);
 
@@ -65,6 +100,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspaces([]);
     setCsrfToken(null);
     setActiveWorkspaceIdState(null);
+    writeStoredWorkspaceId(null);
     setSessionExpired(expired);
   }, []);
 
@@ -110,6 +146,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (workspaceId: string) => {
       if (workspaces.some((w) => w.id === workspaceId)) {
         setActiveWorkspaceIdState(workspaceId);
+        writeStoredWorkspaceId(workspaceId);
       }
     },
     [workspaces],

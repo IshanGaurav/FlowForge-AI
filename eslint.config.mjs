@@ -10,6 +10,8 @@ export default tseslint.config(
       '**/dist/**',
       '**/.next/**',
       '**/coverage/**',
+      'playwright-report/**',
+      'test-results/**',
       'packages/database/prisma/migrations/**',
       'packages/database/src/generated/**',
       'apps/web/next-env.d.ts',

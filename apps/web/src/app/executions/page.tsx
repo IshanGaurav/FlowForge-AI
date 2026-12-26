@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { RefreshCw } from 'lucide-react';
-import type { WorkflowRunStatus, WorkflowRunSummary } from '@flowforge/contracts';
-import { apiRuns, ApiClientError } from '@/lib/api-client';
+import type { WorkflowRunStatus, WorkflowRunSummary, WorkflowSummary } from '@flowforge/contracts';
+import { apiRuns, apiWorkflows, ApiClientError } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import { AppShell } from '@/components/app-shell';
 import { Badge } from '@/components/ui/badge';
@@ -28,14 +28,91 @@ function statusVariant(status: WorkflowRunStatus): 'teal' | 'amber' | 'rose' | '
   }
 }
 
+type TimeRangeKey = 'all' | '24h' | '7d' | '30d';
+
+function computeCreatedAfter(range: TimeRangeKey): string | undefined {
+  if (range === 'all') return undefined;
+  const now = Date.now();
+  const ms =
+    range === '24h'
+      ? 24 * 60 * 60 * 1000
+      : range === '7d'
+        ? 7 * 24 * 60 * 60 * 1000
+        : 30 * 24 * 60 * 60 * 1000;
+  return new Date(now - ms).toISOString();
+}
+
 export default function ExecutionsPage() {
   const { user, activeWorkspace, handleSessionExpired } = useAuth();
   const [runs, setRuns] = useState<WorkflowRunSummary[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>('');
+  const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
+  const [workflowSearch, setWorkflowSearch] = useState('');
+  const [debouncedWfSearch, setDebouncedWfSearch] = useState('');
+  const [wfNextCursor, setWfNextCursor] = useState<string | null>(null);
+  const [wfHasMore, setWfHasMore] = useState(false);
+  const [loadingMoreWorkflows, setLoadingMoreWorkflows] = useState(false);
+  const [selectedWorkflowOption, setSelectedWorkflowOption] = useState<WorkflowSummary | null>(
+    null,
+  );
+  const [workflowFilter, setWorkflowFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [timeRange, setTimeRange] = useState<TimeRangeKey>('all');
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedWfSearch(workflowSearch.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [workflowSearch]);
+
+  const loadWorkflowOptions = useCallback(
+    async (cursor?: string) => {
+      if (!activeWorkspace) {
+        setWorkflows([]);
+        setWfNextCursor(null);
+        setWfHasMore(false);
+        return;
+      }
+      if (cursor) {
+        setLoadingMoreWorkflows(true);
+      }
+      try {
+        const res = await apiWorkflows.list(activeWorkspace.id, {
+          limit: 50,
+          includeArchived: true,
+          search: debouncedWfSearch || undefined,
+          cursor,
+        });
+        setWorkflows((prev) => {
+          if (!cursor) return res.workflows;
+          const seen = new Set(prev.map((w) => w.id));
+          const merged = [...prev];
+          for (const wf of res.workflows) {
+            if (!seen.has(wf.id)) merged.push(wf);
+          }
+          return merged;
+        });
+        setWfNextCursor(res.pagination.nextCursor);
+        setWfHasMore(res.pagination.hasMore);
+      } catch {
+        // Non-fatal filter list failure.
+      } finally {
+        setLoadingMoreWorkflows(false);
+      }
+    },
+    [activeWorkspace, debouncedWfSearch],
+  );
+
+  useEffect(() => {
+    void loadWorkflowOptions();
+  }, [loadWorkflowOptions]);
+
+  const visibleWorkflowOptions =
+    selectedWorkflowOption && !workflows.some((w) => w.id === selectedWorkflowOption.id)
+      ? [selectedWorkflowOption, ...workflows]
+      : workflows;
 
   const loadRuns = useCallback(
     async (cursor?: string) => {
@@ -53,7 +130,9 @@ export default function ExecutionsPage() {
         const res = await apiRuns.list(activeWorkspace.id, {
           limit: 20,
           cursor,
+          workflowId: workflowFilter || undefined,
           status: (statusFilter || undefined) as WorkflowRunStatus | undefined,
+          createdAfter: computeCreatedAfter(timeRange),
         });
         setRuns((prev) => (cursor ? [...prev, ...res.runs] : res.runs));
         setNextCursor(res.pagination.nextCursor);
@@ -68,7 +147,7 @@ export default function ExecutionsPage() {
         setLoadingMore(false);
       }
     },
-    [activeWorkspace, statusFilter, handleSessionExpired],
+    [activeWorkspace, workflowFilter, statusFilter, timeRange, handleSessionExpired],
   );
 
   useEffect(() => {
@@ -96,15 +175,53 @@ export default function ExecutionsPage() {
   return (
     <AppShell title="Workflow Executions">
       <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h2 className="text-lg font-semibold text-[#eef2f7]">Execution History</h2>
             <p className="text-xs text-[#94a3b8]">
-              Live database-backed workflow runs for{' '}
+              Durable PostgreSQL execution records for{' '}
               <span className="font-mono-tech text-[#cbd5e1]">{activeWorkspace?.name}</span>.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              aria-label="Search workflow filter"
+              value={workflowSearch}
+              onChange={(e) => setWorkflowSearch(e.target.value)}
+              placeholder="Search workflows..."
+              className="h-9 w-36 rounded-md border border-[#263042] bg-[#0c0f14] px-2.5 text-xs text-[#eef2f7] placeholder:text-[#64748b] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f59e0b]/70"
+            />
+            <select
+              aria-label="Filter executions by workflow"
+              value={workflowFilter}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setWorkflowFilter(nextId);
+                setSelectedWorkflowOption(
+                  nextId ? (visibleWorkflowOptions.find((w) => w.id === nextId) ?? null) : null,
+                );
+              }}
+              className="h-9 max-w-[180px] rounded-md border border-[#263042] bg-[#0c0f14] px-2.5 text-xs text-[#eef2f7]"
+            >
+              <option value="">All Workflows</option>
+              {visibleWorkflowOptions.map((wf) => (
+                <option key={wf.id} value={wf.id}>
+                  {wf.name}
+                </option>
+              ))}
+            </select>
+            {wfHasMore && wfNextCursor && (
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label="Load more workflows"
+                disabled={loadingMoreWorkflows}
+                onClick={() => void loadWorkflowOptions(wfNextCursor)}
+              >
+                {loadingMoreWorkflows ? 'Loading...' : 'More workflows'}
+              </Button>
+            )}
             <select
               aria-label="Filter executions by status"
               value={statusFilter}
@@ -118,6 +235,17 @@ export default function ExecutionsPage() {
               <option value="FAILED">FAILED</option>
               <option value="CANCEL_REQUESTED">CANCEL_REQUESTED</option>
               <option value="CANCELLED">CANCELLED</option>
+            </select>
+            <select
+              aria-label="Filter executions by time range"
+              value={timeRange}
+              onChange={(e) => setTimeRange(e.target.value as TimeRangeKey)}
+              className="h-9 rounded-md border border-[#263042] bg-[#0c0f14] px-2.5 text-xs text-[#eef2f7]"
+            >
+              <option value="all">All Time</option>
+              <option value="24h">Last 24h</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
             </select>
             <Button variant="secondary" size="sm" onClick={() => void loadRuns()}>
               <RefreshCw className="h-3.5 w-3.5" />
@@ -141,8 +269,8 @@ export default function ExecutionsPage() {
               <p className="p-6 text-sm text-[#94a3b8]">Loading executions...</p>
             ) : runs.length === 0 ? (
               <div className="p-6 text-sm text-[#94a3b8]">
-                No executions recorded yet. Open a published workflow and click{' '}
-                <strong>Run Active Version</strong> to trigger a durable run.
+                No executions match the current filters. Open a published workflow in the studio and
+                click <strong>Run</strong> to start an execution.
               </div>
             ) : (
               <div className="overflow-x-auto">

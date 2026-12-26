@@ -90,4 +90,32 @@ export class ApiConfigService {
   get argon2MaxConcurrency(): number {
     return this.config.argon2MaxConcurrency;
   }
+
+  get ssePollIntervalMs(): number {
+    return this.config.ssePollIntervalMs;
+  }
+
+  get sseHeartbeatIntervalMs(): number {
+    return this.config.sseHeartbeatIntervalMs;
+  }
+
+  get sseReauthIntervalMs(): number {
+    return this.config.sseReauthIntervalMs;
+  }
+
+  get sseMaxLifetimeMs(): number {
+    return this.config.sseMaxLifetimeMs;
+  }
+
+  get sseMaxConcurrentPerUser(): number {
+    return this.config.sseMaxConcurrentPerUser;
+  }
+
+  get sseMaxConcurrentGlobal(): number {
+    return this.config.sseMaxConcurrentGlobal;
+  }
+
+  get sseBatchSize(): number {
+    return this.config.sseBatchSize;
+  }
 }

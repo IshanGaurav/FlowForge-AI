@@ -87,6 +87,7 @@ model Workflow {
   name            String            @db.VarChar(120)
   description     String?           @db.Text
   draftDefinition Json              @map("draft_definition") @db.JsonB
+  draftLayout     Json?             @map("draft_layout") @db.JsonB
   draftRevision   Int               @default(1) @map("draft_revision")
   activeVersionId String?           @map("active_version_id") @db.Uuid
   archivedAt      DateTime?         @map("archived_at") @db.Timestamptz(6)
@@ -111,6 +112,7 @@ model WorkflowVersion {
   workflowId        String     @map("workflow_id") @db.Uuid
   version           Int
   definition        Json       @db.JsonB
+  layout            Json?      @db.JsonB
   digest            String     @db.VarChar(64)
   publishedByUserId String?    @map("published_by_user_id") @db.Uuid
   publishedAt       DateTime   @default(now()) @map("published_at") @db.Timestamptz(6)

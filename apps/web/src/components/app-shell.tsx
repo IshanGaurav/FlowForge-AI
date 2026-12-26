@@ -20,7 +20,6 @@ import {
 import { apiWorkspaces, ApiClientError, getApiBaseUrl } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import { cn } from '@/lib/utils';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -66,9 +65,10 @@ interface AppShellProps {
   title: string;
   children: ReactNode;
   statusBadge?: ReactNode;
+  fullBleed?: boolean;
 }
 
-export function AppShell({ title, children, statusBadge }: AppShellProps) {
+export function AppShell({ title, children, statusBadge, fullBleed = false }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
   const {
@@ -323,16 +323,13 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
             <div className="min-w-0">
               <h1 className="truncate text-sm font-semibold text-[#eef2f7]">{title}</h1>
               <p className="font-mono-tech hidden text-[11px] text-[#94a3b8] sm:block">
-                FlowForge AI · Phase 4 · {activeWorkspace ? activeWorkspace.slug : 'Local Stack'}
+                {activeWorkspace ? activeWorkspace.slug : 'Local Stack'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             {statusBadge}
-            <Badge variant="amber" className="hidden sm:inline-flex">
-              Phase 4
-            </Badge>
             <a
               href={docsUrl}
               target="_blank"
@@ -345,8 +342,10 @@ export function AppShell({ title, children, statusBadge }: AppShellProps) {
           </div>
         </header>
 
-        <main className="ff-grid-backdrop flex-1 p-4 sm:p-6 lg:p-8">
-          <div className="mx-auto max-w-6xl">
+        <main
+          className={cn('ff-grid-backdrop flex-1 min-w-0', fullBleed ? 'p-0' : 'p-4 sm:p-6 lg:p-8')}
+        >
+          <div className={cn(fullBleed ? 'h-full w-full' : 'mx-auto max-w-6xl')}>
             {sessionExpired && (
               <div
                 role="alert"

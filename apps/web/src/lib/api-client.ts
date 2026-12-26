@@ -23,11 +23,13 @@ import {
   type UpdateWorkflowRequest,
   type UpdateWorkspaceRequest,
   type WorkflowDetail,
+  type WorkflowListStatusFilter,
   type WorkflowRunDetail,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
   type WorkflowSummary,
   type WorkflowVersionSummary,
+  type WorkspaceDashboardSummary,
   type WorkspaceDetail,
   type WorkspaceMember,
 } from '@flowforge/contracts';
@@ -280,6 +282,8 @@ export const apiWorkspaces = {
     }),
   get: (workspaceId: string) =>
     requestSameOrigin<WorkspaceDetail>(`/api/v1/workspaces/${workspaceId}`),
+  dashboard: (workspaceId: string) =>
+    requestSameOrigin<WorkspaceDashboardSummary>(`/api/v1/workspaces/${workspaceId}/dashboard`),
   update: (workspaceId: string, payload: UpdateWorkspaceRequest, csrfToken: string) =>
     requestSameOrigin<WorkspaceDetail>(`/api/v1/workspaces/${workspaceId}`, {
       method: 'PATCH',
@@ -316,12 +320,19 @@ export const apiWorkspaces = {
 export const apiWorkflows = {
   list: (
     workspaceId: string,
-    params: { cursor?: string; limit?: number; search?: string; includeArchived?: boolean } = {},
+    params: {
+      cursor?: string;
+      limit?: number;
+      search?: string;
+      status?: WorkflowListStatusFilter;
+      includeArchived?: boolean;
+    } = {},
   ) => {
     const qs = new URLSearchParams();
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.search) qs.set('search', params.search);
+    if (params.status) qs.set('status', params.status);
     if (params.includeArchived) qs.set('includeArchived', 'true');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return requestSameOrigin<{ workflows: WorkflowSummary[]; pagination: PaginationMeta }>(
@@ -387,6 +398,10 @@ export const apiWorkflows = {
     requestSameOrigin<{ versions: WorkflowVersionSummary[] }>(
       `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/versions`,
     ),
+  getVersion: (workspaceId: string, workflowId: string, versionId: string) =>
+    requestSameOrigin<WorkflowVersionSummary>(
+      `/api/v1/workspaces/${workspaceId}/workflows/${workflowId}/versions/${versionId}`,
+    ),
 };
 
 // --- Workflow Executions (Phase 4) ---
@@ -417,6 +432,8 @@ export const apiRuns = {
       limit?: number;
       workflowId?: string;
       status?: WorkflowRunStatus;
+      createdAfter?: string;
+      createdBefore?: string;
     } = {},
   ) => {
     const qs = new URLSearchParams();
@@ -424,6 +441,8 @@ export const apiRuns = {
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.workflowId) qs.set('workflowId', params.workflowId);
     if (params.status) qs.set('status', params.status);
+    if (params.createdAfter) qs.set('createdAfter', params.createdAfter);
+    if (params.createdBefore) qs.set('createdBefore', params.createdBefore);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return requestSameOrigin<ListWorkflowRunsResponse>(
       `/api/v1/workspaces/${workspaceId}/runs${suffix}`,

@@ -10,9 +10,11 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
-import { ApiCookieAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { ApiCookieAuth, ApiHeader, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import {
   CreateWorkflowRunRequestSchema,
   IdempotencyKeySchema,
@@ -34,13 +36,17 @@ import { parseZodInput } from '../common/http/zod-validation';
 import { RequirePermission } from '../rbac/require-permission.decorator';
 import { WorkspacePermissionGuard } from '../rbac/workspace-permission.guard';
 import { RunsService } from './runs.service';
+import { RunsSseService } from './runs-sse.service';
 
 @ApiTags('Executions')
 @ApiCookieAuth()
 @Controller('workspaces/:wid')
 @UseGuards(SessionAuthGuard)
 export class RunsController {
-  constructor(@Inject(RunsService) private readonly runsService: RunsService) {}
+  constructor(
+    @Inject(RunsService) private readonly runsService: RunsService,
+    @Inject(RunsSseService) private readonly runsSseService: RunsSseService,
+  ) {}
 
   @Post('workflows/:id/runs')
   @UseGuards(CsrfGuard, WorkspacePermissionGuard)
@@ -120,6 +126,43 @@ export class RunsController {
     const runId = parseZodInput(WorkflowRunIdSchema, rid, 'Invalid workflow run ID');
     const parsedQuery = parseZodInput(ListRunEventsQuerySchema, query, 'Invalid run events query');
     return this.runsService.listRunEvents(req.workspaceMembership!.workspaceId, runId, parsedQuery);
+  }
+
+  @Get('runs/:rid/events/stream')
+  @UseGuards(WorkspacePermissionGuard)
+  @RequirePermission('workflows:read')
+  @ApiHeader({
+    name: 'Last-Event-ID',
+    required: false,
+    description:
+      'Resume SSE stream after this durable sequence number (takes precedence over afterSeq).',
+  })
+  @ApiQuery({
+    name: 'afterSeq',
+    required: false,
+    description: 'Optional resume cursor sequence number when Last-Event-ID header is absent.',
+  })
+  @ApiOperation({
+    summary: 'Stream live durable execution events over Server-Sent Events (SSE)',
+  })
+  async streamEvents(
+    @Param('rid') rid: string,
+    @Query('afterSeq') afterSeq: string | undefined,
+    @Headers('last-event-id') lastEventId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ): Promise<void> {
+    const runId = parseZodInput(WorkflowRunIdSchema, rid, 'Invalid workflow run ID');
+    await this.runsSseService.streamRunEvents({
+      workspaceId: req.workspaceMembership!.workspaceId,
+      runId,
+      userId: req.auth!.userId,
+      sessionId: req.auth!.sessionId,
+      afterSeqQuery: afterSeq,
+      lastEventIdHeader: lastEventId,
+      req,
+      res,
+    });
   }
 
   @Post('runs/:rid/cancel')

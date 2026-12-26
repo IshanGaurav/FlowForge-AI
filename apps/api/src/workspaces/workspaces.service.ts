@@ -11,8 +11,10 @@ import {
   type CreateWorkspaceRequest,
   type UpdateMemberRoleRequest,
   type UpdateWorkspaceRequest,
+  type WorkspaceDashboardSummary,
   type WorkspaceDetail,
   type WorkspaceMember,
+  type WorkflowRunSummary,
 } from '@flowforge/contracts';
 import { MembershipRole, Prisma } from '@flowforge/database';
 import { AuditService } from '../audit/audit.service';
@@ -171,6 +173,95 @@ export class WorkspacesService {
       workflowCount: workspace._count.workflows,
       createdAt: workspace.createdAt.toISOString(),
       updatedAt: workspace.updatedAt.toISOString(),
+    };
+  }
+
+  async getDashboardSummary(workspaceId: string): Promise<WorkspaceDashboardSummary> {
+    const db = this.database.getClient();
+    const [
+      workflowCount,
+      publishedWorkflowCount,
+      archivedWorkflowCount,
+      memberCount,
+      runGroups,
+      recentRunRows,
+    ] = await Promise.all([
+      db.workflow.count({ where: { workspaceId, archivedAt: null } }),
+      db.workflow.count({
+        where: { workspaceId, archivedAt: null, activeVersionId: { not: null } },
+      }),
+      db.workflow.count({ where: { workspaceId, archivedAt: { not: null } } }),
+      db.membership.count({ where: { workspaceId } }),
+      db.workflowRun.groupBy({
+        by: ['status'],
+        where: { workspaceId },
+        _count: { _all: true },
+      }),
+      db.workflowRun.findMany({
+        where: { workspaceId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 5,
+        include: {
+          workflow: { select: { name: true } },
+          workflowVersion: { select: { version: true } },
+        },
+      }),
+    ]);
+
+    let total = 0;
+    let active = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let cancelled = 0;
+
+    for (const g of runGroups) {
+      const c = g._count._all;
+      total += c;
+      if (g.status === 'SUCCEEDED') {
+        succeeded += c;
+      } else if (g.status === 'FAILED' || g.status === 'NEEDS_REVIEW') {
+        failed += c;
+      } else if (g.status === 'CANCELLED') {
+        cancelled += c;
+      } else {
+        active += c;
+      }
+    }
+
+    const recentRuns: WorkflowRunSummary[] = recentRunRows.map((row) => ({
+      id: row.id,
+      workspaceId: row.workspaceId,
+      workflowId: row.workflowId,
+      workflowName: row.workflow.name,
+      workflowVersionId: row.workflowVersionId,
+      workflowVersionNumber: row.workflowVersion.version,
+      initiatedByUserId: row.initiatedByUserId,
+      triggerType: row.triggerType,
+      status: row.status,
+      idempotencyKey: row.idempotencyKey,
+      parentRunId: row.parentRunId,
+      stopReason: row.stopReason,
+      errorCode: row.errorCode,
+      errorMessage: row.errorMessage,
+      cancelRequestedAt: row.cancelRequestedAt ? row.cancelRequestedAt.toISOString() : null,
+      startedAt: row.startedAt ? row.startedAt.toISOString() : null,
+      completedAt: row.completedAt ? row.completedAt.toISOString() : null,
+      durationMs:
+        row.startedAt && row.completedAt
+          ? Math.max(0, row.completedAt.getTime() - row.startedAt.getTime())
+          : null,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    }));
+
+    return {
+      workspaceId,
+      workflowCount,
+      publishedWorkflowCount,
+      archivedWorkflowCount,
+      memberCount,
+      runCounts: { total, active, succeeded, failed, cancelled },
+      recentRuns,
     };
   }
 

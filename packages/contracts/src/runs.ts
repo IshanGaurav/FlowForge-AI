@@ -2,8 +2,14 @@ import { z } from 'zod';
 import { NodeRunStatusSchema, NodeTypeSchema, WorkflowRunStatusSchema } from './enums';
 import { UuidSchema } from './identifiers';
 import { PaginationMetaSchema } from './api';
+import { WorkflowLayoutSchema } from './workflows';
 
 export const WORKFLOW_EXECUTION_QUEUE_NAME = 'flowforge-workflow-nodes' as const;
+
+export const SSE_EVENT_EXECUTION = 'execution_event' as const;
+export const SSE_EVENT_RUN_TERMINAL = 'run_terminal' as const;
+export const SSE_EVENT_ACCESS_REVOKED = 'access_revoked' as const;
+export const SSE_EVENT_STREAM_END = 'stream_end' as const;
 
 export const RUN_INPUT_MAX_BYTES = 65_536; // 64 KiB
 export const NODE_OUTPUT_MAX_BYTES = 65_536; // 64 KiB
@@ -85,6 +91,8 @@ export const ListWorkflowRunsQuerySchema = z.object({
   cursor: UuidSchema.optional(),
   workflowId: UuidSchema.optional(),
   status: WorkflowRunStatusSchema.optional(),
+  createdAfter: z.string().datetime().optional(),
+  createdBefore: z.string().datetime().optional(),
 });
 
 export const ListRunEventsQuerySchema = z.object({
@@ -162,6 +170,8 @@ export const EdgeRunSummarySchema = z.object({
 
 export const WorkflowRunDetailSchema = WorkflowRunSummarySchema.extend({
   input: z.record(z.string(), z.unknown()),
+  workflowVersionDefinition: z.unknown(),
+  workflowVersionLayout: WorkflowLayoutSchema.nullable(),
   nodeRuns: z.array(NodeRunSummarySchema),
   edgeRuns: z.array(EdgeRunSummarySchema),
 });

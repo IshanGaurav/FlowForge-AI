@@ -1,0 +1,709 @@
+'use client';
+
+import { useState } from 'react';
+import { Copy, Info, Plus, Trash2 } from 'lucide-react';
+import { NODE_REGISTRY_SPEC, type GraphValidationError } from '@flowforge/contracts';
+import type { FlowCanvasNode } from '@/lib/workflow-canvas-adapter';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+
+interface NodeInspectorProps {
+  node: FlowCanvasNode | null;
+  errors: readonly GraphValidationError[];
+  readOnly: boolean;
+  onUpdateNode: (
+    nodeId: string,
+    patch: { label?: string; config?: Record<string, unknown> },
+  ) => void;
+  onDuplicateNode: (nodeId: string) => void;
+  onDeleteNode: (nodeId: string) => void;
+}
+
+type PrimitiveKind = 'string' | 'number' | 'boolean' | 'null';
+
+function detectKind(value: unknown): PrimitiveKind {
+  if (typeof value === 'number') return 'number';
+  if (typeof value === 'boolean') return 'boolean';
+  if (value === null) return 'null';
+  return 'string';
+}
+
+function coercePrimitive(kind: PrimitiveKind, raw: string): string | number | boolean | null {
+  if (kind === 'null') return null;
+  if (kind === 'boolean') return raw === 'true';
+  if (kind === 'number') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return raw;
+}
+
+export function NodeInspector({
+  node,
+  errors,
+  readOnly,
+  onUpdateNode,
+  onDuplicateNode,
+  onDeleteNode,
+}: NodeInspectorProps) {
+  const [newTransformKey, setNewTransformKey] = useState('');
+
+  if (!node) {
+    return (
+      <div className="flex h-full flex-col justify-center bg-[#10141c] p-5 text-center">
+        <p className="text-xs font-medium text-[#cbd5e1]">No node selected</p>
+        <p className="mt-1 text-[11px] text-[#64748b]">
+          Select a node on the canvas to configure its label, parameters, and retry settings.
+        </p>
+      </div>
+    );
+  }
+
+  const spec = NODE_REGISTRY_SPEC[node.data.nodeType];
+  const cfg = node.data.config ?? {};
+  const nodeErrors = errors.filter((e) => e.nodeId === node.id);
+
+  const setConfigField = (key: string, value: unknown) => {
+    const next = { ...cfg };
+    if (value === undefined || value === '') {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+    onUpdateNode(node.id, { config: next });
+  };
+
+  const renderTransformEditor = () => {
+    const fields =
+      cfg.fields && typeof cfg.fields === 'object' && !Array.isArray(cfg.fields)
+        ? (cfg.fields as Record<string, unknown>)
+        : {};
+
+    const updateField = (key: string, value: unknown) => {
+      setConfigField('fields', { ...fields, [key]: value });
+    };
+
+    const removeField = (key: string) => {
+      const next = { ...fields };
+      delete next[key];
+      setConfigField('fields', next);
+    };
+
+    const addField = () => {
+      const trimmed = newTransformKey.trim();
+      if (!trimmed || Object.prototype.hasOwnProperty.call(fields, trimmed)) return;
+      updateField(trimmed, '');
+      setNewTransformKey('');
+    };
+
+    return (
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <Label className="text-[11px]">Output Field Mappings</Label>
+          <span className="font-mono-tech text-[10px] text-[#64748b]">
+            $input.* · $prev.* · $nodes.*
+          </span>
+        </div>
+        <div className="space-y-2">
+          {Object.entries(fields).map(([key, value]) => {
+            const kind = detectKind(value);
+            return (
+              <div
+                key={key}
+                className="space-y-1.5 rounded-md border border-[#263042] bg-[#0c0f14] p-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-tech truncate text-[11px] font-medium text-[#eef2f7]">
+                    {key}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <select
+                      aria-label={`Type for mapping ${key}`}
+                      disabled={readOnly}
+                      value={kind}
+                      onChange={(e) =>
+                        updateField(
+                          key,
+                          coercePrimitive(e.target.value as PrimitiveKind, String(value ?? '')),
+                        )
+                      }
+                      className="h-6 rounded border border-[#263042] bg-[#151b26] px-1 text-[10px] text-[#cbd5e1]"
+                    >
+                      <option value="string">string</option>
+                      <option value="number">number</option>
+                      <option value="boolean">boolean</option>
+                      <option value="null">null</option>
+                    </select>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => removeField(key)}
+                        aria-label={`Remove mapping ${key}`}
+                        className="rounded p-1 text-[#64748b] hover:text-[#fda4af] cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {kind === 'boolean' ? (
+                  <select
+                    aria-label={`Value for mapping ${key}`}
+                    disabled={readOnly}
+                    value={String(Boolean(value))}
+                    onChange={(e) => updateField(key, e.target.value === 'true')}
+                    className="h-8 w-full rounded border border-[#263042] bg-[#151b26] px-2 text-xs text-[#eef2f7]"
+                  >
+                    <option value="true">true</option>
+                    <option value="false">false</option>
+                  </select>
+                ) : kind === 'null' ? (
+                  <p className="font-mono-tech text-[10px] text-[#64748b]">null</p>
+                ) : (
+                  <Input
+                    aria-label={`Value for mapping ${key}`}
+                    disabled={readOnly}
+                    type={kind === 'number' ? 'number' : 'text'}
+                    value={value === undefined ? '' : String(value)}
+                    onChange={(e) => updateField(key, coercePrimitive(kind, e.target.value))}
+                    placeholder={kind === 'string' ? '$input.field or literal' : '0'}
+                    className="h-8 text-xs font-mono-tech"
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {!readOnly && (
+          <div className="flex gap-1.5">
+            <Input
+              aria-label="New transform field key"
+              value={newTransformKey}
+              onChange={(e) => setNewTransformKey(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addField();
+                }
+              }}
+              placeholder="New field key..."
+              className="h-8 text-xs font-mono-tech"
+            />
+            <Button type="button" size="sm" variant="secondary" onClick={addField}>
+              <Plus className="h-3.5 w-3.5" />
+              Add
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderConditionEditor = () => {
+    const valKind = detectKind(cfg.value);
+    const operator = String(cfg.operator ?? 'equals');
+    return (
+      <div className="space-y-3">
+        <div className="space-y-1">
+          <Label htmlFor="cond-field">Field Path</Label>
+          <Input
+            id="cond-field"
+            disabled={readOnly}
+            value={String(cfg.field ?? '')}
+            onChange={(e) => setConfigField('field', e.target.value)}
+            placeholder="input.severity"
+            className="h-8 text-xs font-mono-tech"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="cond-op">Operator</Label>
+          <select
+            id="cond-op"
+            disabled={readOnly}
+            value={operator}
+            onChange={(e) => setConfigField('operator', e.target.value)}
+            className="flex h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+          >
+            <option value="equals">equals</option>
+            <option value="notEquals">notEquals</option>
+            <option value="contains">contains</option>
+            <option value="exists">exists</option>
+            <option value="gt">gt</option>
+            <option value="gte">gte</option>
+            <option value="lt">lt</option>
+            <option value="lte">lte</option>
+          </select>
+        </div>
+        {operator !== 'exists' && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="cond-value">Comparison Value</Label>
+              <select
+                aria-label="Condition value type"
+                disabled={readOnly}
+                value={valKind}
+                onChange={(e) =>
+                  setConfigField(
+                    'value',
+                    coercePrimitive(e.target.value as PrimitiveKind, String(cfg.value ?? '')),
+                  )
+                }
+                className="h-6 rounded border border-[#263042] bg-[#151b26] px-1 text-[10px] text-[#cbd5e1]"
+              >
+                <option value="string">string</option>
+                <option value="number">number</option>
+                <option value="boolean">boolean</option>
+                <option value="null">null</option>
+              </select>
+            </div>
+            {valKind === 'boolean' ? (
+              <select
+                id="cond-value"
+                disabled={readOnly}
+                value={String(Boolean(cfg.value))}
+                onChange={(e) => setConfigField('value', e.target.value === 'true')}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="true">true</option>
+                <option value="false">false</option>
+              </select>
+            ) : valKind === 'null' ? (
+              <p className="font-mono-tech rounded border border-[#263042] bg-[#0c0f14] px-2 py-1.5 text-xs text-[#64748b]">
+                null
+              </p>
+            ) : (
+              <Input
+                id="cond-value"
+                disabled={readOnly}
+                type={valKind === 'number' ? 'number' : 'text'}
+                value={cfg.value === undefined ? '' : String(cfg.value)}
+                onChange={(e) => setConfigField('value', coercePrimitive(valKind, e.target.value))}
+                className="h-8 text-xs font-mono-tech"
+              />
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSchemaFields = () => {
+    switch (node.data.nodeType) {
+      case 'manualTrigger':
+        return (
+          <div className="space-y-1">
+            <Label htmlFor="manual-desc">Description</Label>
+            <Input
+              id="manual-desc"
+              disabled={readOnly}
+              value={String(cfg.description ?? '')}
+              onChange={(e) => setConfigField('description', e.target.value)}
+              maxLength={240}
+              placeholder="Manual trigger description"
+              className="h-8 text-xs"
+            />
+          </div>
+        );
+      case 'transform':
+        return renderTransformEditor();
+      case 'condition':
+        return renderConditionEditor();
+      case 'join':
+        return (
+          <div className="space-y-1">
+            <Label htmlFor="join-strategy">Join Strategy</Label>
+            <select
+              id="join-strategy"
+              disabled={readOnly}
+              value={String(cfg.strategy ?? 'waitForAllActive')}
+              onChange={(e) => setConfigField('strategy', e.target.value)}
+              className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+            >
+              <option value="waitForAllActive">waitForAllActive</option>
+            </select>
+          </div>
+        );
+      case 'output':
+        return (
+          <div className="space-y-1">
+            <Label htmlFor="output-label">Output Label</Label>
+            <Input
+              id="output-label"
+              disabled={readOnly}
+              value={String(cfg.label ?? '')}
+              onChange={(e) => setConfigField('label', e.target.value)}
+              maxLength={120}
+              placeholder="e.g. final-report"
+              className="h-8 text-xs"
+            />
+          </div>
+        );
+      case 'webhookTrigger':
+        return (
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="wh-source">Source</Label>
+              <select
+                id="wh-source"
+                disabled={readOnly}
+                value={String(cfg.source ?? 'github')}
+                onChange={(e) => setConfigField('source', e.target.value)}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="github">github</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="wh-cred">Credential Ref (never raw secret)</Label>
+              <Input
+                id="wh-cred"
+                disabled={readOnly}
+                value={String(cfg.credentialRef ?? '')}
+                onChange={(e) => setConfigField('credentialRef', e.target.value)}
+                placeholder="cred_github_webhook"
+                className="h-8 text-xs font-mono-tech"
+              />
+            </div>
+          </div>
+        );
+      case 'scheduleTrigger':
+        return (
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="sched-cron">Cron Expression (5-field UTC)</Label>
+              <Input
+                id="sched-cron"
+                disabled={readOnly}
+                value={String(cfg.cron ?? '')}
+                onChange={(e) => setConfigField('cron', e.target.value)}
+                placeholder="0 9 * * *"
+                className="h-8 text-xs font-mono-tech"
+              />
+            </div>
+            <p className="text-[10px] text-[#64748b]">Time zone: UTC (fixed).</p>
+          </div>
+        );
+      case 'githubRead':
+      case 'githubAction':
+        return (
+          <div className="space-y-2.5">
+            <div className="space-y-1">
+              <Label htmlFor="gh-op">Operation</Label>
+              <select
+                id="gh-op"
+                disabled={readOnly}
+                value={String(
+                  cfg.operation ??
+                    (node.data.nodeType === 'githubRead' ? 'listIssues' : 'addComment'),
+                )}
+                onChange={(e) => setConfigField('operation', e.target.value)}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                {node.data.nodeType === 'githubRead' ? (
+                  <>
+                    <option value="getIssue">getIssue</option>
+                    <option value="listIssues">listIssues</option>
+                    <option value="listPullRequests">listPullRequests</option>
+                    <option value="getChecks">getChecks</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="addComment">addComment</option>
+                    <option value="addLabels">addLabels</option>
+                  </>
+                )}
+              </select>
+            </div>
+            <Input
+              aria-label="Repository owner"
+              disabled={readOnly}
+              value={String(cfg.owner ?? '')}
+              onChange={(e) => setConfigField('owner', e.target.value)}
+              placeholder="owner"
+              className="h-8 text-xs font-mono-tech"
+            />
+            <Input
+              aria-label="Repository name"
+              disabled={readOnly}
+              value={String(cfg.repo ?? '')}
+              onChange={(e) => setConfigField('repo', e.target.value)}
+              placeholder="repo"
+              className="h-8 text-xs font-mono-tech"
+            />
+            <Input
+              aria-label="Credential reference"
+              disabled={readOnly}
+              value={String(cfg.credentialRef ?? '')}
+              onChange={(e) => setConfigField('credentialRef', e.target.value)}
+              placeholder="credentialRef (no raw tokens)"
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        );
+      case 'httpRequest':
+        return (
+          <div className="space-y-2.5">
+            <select
+              aria-label="HTTP method"
+              disabled={readOnly}
+              value={String(cfg.method ?? 'GET')}
+              onChange={(e) => setConfigField('method', e.target.value)}
+              className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+            >
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="PUT">PUT</option>
+              <option value="PATCH">PATCH</option>
+              <option value="DELETE">DELETE</option>
+            </select>
+            <Input
+              aria-label="Request URL"
+              disabled={readOnly}
+              value={String(cfg.url ?? '')}
+              onChange={(e) => setConfigField('url', e.target.value)}
+              placeholder="https://api.example.com/..."
+              className="h-8 text-xs font-mono-tech"
+            />
+            <Input
+              aria-label="Credential reference"
+              disabled={readOnly}
+              value={String(cfg.credentialRef ?? '')}
+              onChange={(e) => setConfigField('credentialRef', e.target.value)}
+              placeholder="credentialRef (no raw keys)"
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        );
+      case 'slackNotify':
+        return (
+          <div className="space-y-2.5">
+            <Input
+              aria-label="Slack channel"
+              disabled={readOnly}
+              value={String(cfg.channel ?? '')}
+              onChange={(e) => setConfigField('channel', e.target.value)}
+              placeholder="#engineering"
+              className="h-8 text-xs font-mono-tech"
+            />
+            <textarea
+              aria-label="Message template"
+              disabled={readOnly}
+              value={String(cfg.messageTemplate ?? '')}
+              onChange={(e) => setConfigField('messageTemplate', e.target.value)}
+              rows={3}
+              placeholder="Message template..."
+              className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+            />
+            <Input
+              aria-label="Credential reference"
+              disabled={readOnly}
+              value={String(cfg.credentialRef ?? '')}
+              onChange={(e) => setConfigField('credentialRef', e.target.value)}
+              placeholder="credentialRef (no raw tokens)"
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        );
+      case 'aiAgent':
+        return (
+          <div className="space-y-2.5">
+            <select
+              aria-label="AI provider"
+              disabled={readOnly}
+              value={String(cfg.provider ?? 'mock')}
+              onChange={(e) => setConfigField('provider', e.target.value)}
+              className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+            >
+              <option value="mock">mock</option>
+              <option value="ollama">ollama</option>
+              <option value="gemini">gemini</option>
+              <option value="groq">groq</option>
+            </select>
+            <Input
+              aria-label="Model name"
+              disabled={readOnly}
+              value={String(cfg.model ?? '')}
+              onChange={(e) => setConfigField('model', e.target.value)}
+              placeholder="model identifier"
+              className="h-8 text-xs font-mono-tech"
+            />
+            <textarea
+              aria-label="Agent instructions"
+              disabled={readOnly}
+              value={String(cfg.instructions ?? '')}
+              onChange={(e) => setConfigField('instructions', e.target.value)}
+              rows={3}
+              placeholder="Instructions..."
+              className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+            />
+            <Input
+              aria-label="Max steps"
+              disabled={readOnly}
+              type="number"
+              min={1}
+              max={10}
+              value={String(cfg.maxSteps ?? 3)}
+              onChange={(e) => setConfigField('maxSteps', Number(e.target.value) || 1)}
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        );
+      case 'humanApproval':
+        return (
+          <div className="space-y-2.5">
+            <textarea
+              aria-label="Approval summary"
+              disabled={readOnly}
+              value={String(cfg.summary ?? '')}
+              onChange={(e) => setConfigField('summary', e.target.value)}
+              rows={3}
+              placeholder="Approval request summary..."
+              className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+            />
+            <Input
+              aria-label="Expiry minutes"
+              disabled={readOnly}
+              type="number"
+              min={5}
+              max={10080}
+              value={String(cfg.expiryMinutes ?? 1440)}
+              onChange={(e) => setConfigField('expiryMinutes', Number(e.target.value) || 1440)}
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="flex h-full flex-col bg-[#10141c]">
+      <div className="flex items-center justify-between border-b border-[#263042] p-3">
+        <div className="min-w-0">
+          <p className="truncate text-xs font-semibold text-[#eef2f7]">Node Inspector</p>
+          <p className="font-mono-tech truncate text-[10px] text-[#64748b]">{node.id}</p>
+        </div>
+        <Badge variant={spec.executableInCurrentPhase ? 'teal' : 'neutral'}>
+          {spec.executableInCurrentPhase ? 'Executable' : 'Pending'}
+        </Badge>
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto p-3 text-xs">
+        {!spec.executableInCurrentPhase && (
+          <div className="flex items-start gap-2 rounded-md border border-[#f59e0b]/30 bg-[#f59e0b]/10 p-2.5 text-[11px] text-[#fde68a]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <p>
+              Configuration schema is supported and saved, but runtime execution for{' '}
+              <span className="font-mono-tech">{node.data.nodeType}</span> belongs to a later phase.
+              Never enter raw API keys here.
+            </p>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          <Label htmlFor="node-label-input">Display Label</Label>
+          <Input
+            id="node-label-input"
+            disabled={readOnly}
+            value={node.data.label ?? ''}
+            onChange={(e) => onUpdateNode(node.id, { label: e.target.value })}
+            placeholder={spec.label}
+            maxLength={120}
+            className="h-8 text-xs"
+          />
+        </div>
+
+        <div className="space-y-2 border-t border-[#263042] pt-3">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b]">
+            Configuration ({node.data.nodeType})
+          </p>
+          {renderSchemaFields()}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 border-t border-[#263042] pt-3">
+          <div className="space-y-1">
+            <Label htmlFor="node-timeout">Timeout (ms)</Label>
+            <Input
+              id="node-timeout"
+              disabled={readOnly}
+              type="number"
+              min={100}
+              max={300000}
+              value={cfg.timeoutMs !== undefined ? String(cfg.timeoutMs) : ''}
+              onChange={(e) =>
+                setConfigField(
+                  'timeoutMs',
+                  e.target.value === '' ? undefined : Number(e.target.value),
+                )
+              }
+              placeholder="15000"
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="node-retries">Max Retries</Label>
+            <Input
+              id="node-retries"
+              disabled={readOnly}
+              type="number"
+              min={0}
+              max={5}
+              value={cfg.maxRetries !== undefined ? String(cfg.maxRetries) : ''}
+              onChange={(e) =>
+                setConfigField(
+                  'maxRetries',
+                  e.target.value === '' ? undefined : Number(e.target.value),
+                )
+              }
+              placeholder="2"
+              className="h-8 text-xs font-mono-tech"
+            />
+          </div>
+        </div>
+
+        {nodeErrors.length > 0 && (
+          <div className="space-y-1.5 border-t border-[#263042] pt-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[#fda4af]">
+              Validation Issues ({nodeErrors.length})
+            </p>
+            {nodeErrors.map((err, i) => (
+              <div
+                key={`${err.code}-${i}`}
+                role="alert"
+                className="rounded border border-[#f43f5e]/30 bg-[#f43f5e]/10 px-2.5 py-1.5 text-[11px] text-[#fecdd3]"
+              >
+                <span className="font-mono-tech font-semibold">[{err.code}]</span> {err.message}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!readOnly && (
+        <div className="flex gap-2 border-t border-[#263042] p-3">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            className="flex-1"
+            onClick={() => onDuplicateNode(node.id)}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Duplicate
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-[#fda4af] hover:bg-[#f43f5e]/15"
+            onClick={() => onDeleteNode(node.id)}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -4,9 +4,9 @@ import { AuthProvider } from '@/lib/auth-context';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'FlowForge AI — Engineering Orchestration Platform',
+  title: 'FlowForge AI — Visual Workflow & Execution Platform',
   description:
-    'Original self-hostable agentic workflow and execution platform (Phase 3: Auth, Multi-Tenancy, RBAC, Workflow Management & DAG Validation).',
+    'Original self-hostable engineering workflow orchestration platform with visual DAG studio, durable execution engine, and live SSE event streaming.',
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

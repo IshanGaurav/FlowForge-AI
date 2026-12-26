@@ -10,3 +10,4 @@ export * from './workspaces';
 export * from './workflow-graph';
 export * from './workflows';
 export * from './runs';
+export * from './dashboard';

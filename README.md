@@ -2,9 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 4 — Custom Durable Workflow Execution Engine.**
-> Implemented: PostgreSQL-authoritative durable execution engine (`workflow_runs`, `node_runs`, `edge_runs`, `node_attempts`, `outbox`, `execution_events`), runtime DAG dependency resolver, 5 deterministic core node executors (`manualTrigger`, `transform`, `condition`, `join`, `output`), transactional outbox dispatcher, distributed BullMQ 6 workers with leases & monotonic fencing tokens, centralized retry policy, cooperative cancellation, rerun, execution API, and minimal execution UI.
-> React Flow visual canvas, SSE live streaming, external connectors (GitHub/Slack/HTTP), AI agents, MCP integration, and human approvals are **planned for Phase 5+**.
+> **Current Phase:** **Phase 5 — Visual Workflow Builder & Real-Time Execution Visualization.**
+> Implemented: Open-source React Flow (`@xyflow/react`) visual workflow studio with searchable 13-node palette, typed configuration inspector (5 executable nodes + 8 schema-backed pending nodes using `credentialRef` only), live DAG validation panel with click-to-focus, undo/redo, deterministic auto-layout, canonical JSON drawer, immutable version-history preview & restore-as-draft, separate nullable `draft_layout`/`layout` DB columns (SHA-256 digest invariant), real PostgreSQL-backed Workspace Dashboard & workflow run rollups, filtered executions list, real-time Execution Graph over immutable version snapshots, and authenticated PostgreSQL-backed SSE streaming (`GET /api/v1/workspaces/:wid/runs/:rid/events/stream`) proxied same-origin with resume/fallback polling.
+> External connectors (GitHub/Slack/HTTP), AI agents, MCP integration, and human approvals runtimes are **planned for Phase 6+**.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
@@ -96,6 +96,7 @@ Visit:
 | `pnpm format:check`          | Verify Prettier formatting                                               |
 | `pnpm test`                  | Run unit tests (no Docker required)                                      |
 | `pnpm test:integration`      | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
+| `pnpm test:e2e`              | Run Playwright E2E suite (Visual Studio & Live SSE) against live stack   |
 | `pnpm test:crash-experiment` | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
 | `pnpm check`                 | Run `format:check`, `lint`, `typecheck`, and `test`                      |
 | `pnpm infra:up`              | Start local PostgreSQL and Valkey via Docker Compose                     |
@@ -118,6 +119,9 @@ Visit:
 - [Infrastructure Guide](infra/README.md)
 - [Phase 2 Verification Report](docs/phase-2-verification.md)
 - [Phase 3 Verification Report](docs/phase-3-verification.md)
+- [Phase 4 Verification Report](docs/phase-4-verification.md)
+- [Phase 5 Verification Report](docs/phase-5-verification.md)
+- [ADR-008: Visual Editor, Layout Separation & SSE](docs/decisions/ADR-008-visual-workflow-editor-layout-and-sse.md)
 - [Phase 4 Verification Report](docs/phase-4-verification.md)
 - [Architectural Decision Records](docs/decisions/)
 

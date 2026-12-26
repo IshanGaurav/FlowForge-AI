@@ -68,6 +68,13 @@ export const ApiEnvSchema = z
     ARGON2_TIME_COST: z.coerce.number().int().min(2).max(10).default(2),
     ARGON2_PARALLELISM: z.coerce.number().int().min(1).max(4).default(1),
     ARGON2_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(4),
+    SSE_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(10000).default(500),
+    SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1000).max(60000).default(15000),
+    SSE_REAUTH_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(10000),
+    SSE_MAX_LIFETIME_MS: z.coerce.number().int().min(1000).max(3600000).default(300000),
+    SSE_MAX_CONCURRENT_PER_USER: z.coerce.number().int().min(1).max(50).default(5),
+    SSE_MAX_CONCURRENT_GLOBAL: z.coerce.number().int().min(1).max(1000).default(100),
+    SSE_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(50),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
@@ -100,6 +107,13 @@ export interface ApiConfig {
   readonly argon2TimeCost: number;
   readonly argon2Parallelism: number;
   readonly argon2MaxConcurrency: number;
+  readonly ssePollIntervalMs: number;
+  readonly sseHeartbeatIntervalMs: number;
+  readonly sseReauthIntervalMs: number;
+  readonly sseMaxLifetimeMs: number;
+  readonly sseMaxConcurrentPerUser: number;
+  readonly sseMaxConcurrentGlobal: number;
+  readonly sseBatchSize: number;
 }
 
 export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.env): ApiConfig {
@@ -125,5 +139,12 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     argon2TimeCost: parsed.ARGON2_TIME_COST,
     argon2Parallelism: parsed.ARGON2_PARALLELISM,
     argon2MaxConcurrency: parsed.ARGON2_MAX_CONCURRENCY,
+    ssePollIntervalMs: parsed.SSE_POLL_INTERVAL_MS,
+    sseHeartbeatIntervalMs: parsed.SSE_HEARTBEAT_INTERVAL_MS,
+    sseReauthIntervalMs: parsed.SSE_REAUTH_INTERVAL_MS,
+    sseMaxLifetimeMs: parsed.SSE_MAX_LIFETIME_MS,
+    sseMaxConcurrentPerUser: parsed.SSE_MAX_CONCURRENT_PER_USER,
+    sseMaxConcurrentGlobal: parsed.SSE_MAX_CONCURRENT_GLOBAL,
+    sseBatchSize: parsed.SSE_BATCH_SIZE,
   };
 }

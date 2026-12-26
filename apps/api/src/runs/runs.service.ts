@@ -9,6 +9,7 @@ import {
 import {
   RUN_INPUT_MAX_BYTES,
   WorkflowDefinitionSchema,
+  WorkflowLayoutSchema,
   findUnsupportedExecutionNodeTypes,
   hasWorkspacePermission,
   type CreateWorkflowRunRequest,
@@ -660,6 +661,14 @@ export class RunsService {
       workspaceId,
       ...(query.workflowId ? { workflowId: query.workflowId } : {}),
       ...(query.status ? { status: query.status } : {}),
+      ...(query.createdAfter || query.createdBefore
+        ? {
+            createdAt: {
+              ...(query.createdAfter ? { gte: new Date(query.createdAfter) } : {}),
+              ...(query.createdBefore ? { lte: new Date(query.createdBefore) } : {}),
+            },
+          }
+        : {}),
     };
 
     const rows = await this.database.getClient().workflowRun.findMany({
@@ -692,7 +701,7 @@ export class RunsService {
       where: { id: runId, workspaceId },
       include: {
         workflow: { select: { name: true } },
-        workflowVersion: { select: { version: true } },
+        workflowVersion: { select: { version: true, definition: true, layout: true } },
         nodeRuns: {
           orderBy: [{ createdAt: 'asc' }, { nodeId: 'asc' }],
           include: {
@@ -763,9 +772,16 @@ export class RunsService {
         ? (row.input as Record<string, unknown>)
         : {};
 
+    const parsedLayout =
+      row.workflowVersion.layout !== null && row.workflowVersion.layout !== undefined
+        ? WorkflowLayoutSchema.safeParse(row.workflowVersion.layout)
+        : null;
+
     return {
       ...toRunSummary(row),
       input: safeInput,
+      workflowVersionDefinition: row.workflowVersion.definition,
+      workflowVersionLayout: parsedLayout?.success ? parsedLayout.data : null,
       nodeRuns,
       edgeRuns,
     };

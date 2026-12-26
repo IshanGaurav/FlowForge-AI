@@ -8,6 +8,8 @@ import {
 import {
   DEFAULT_STARTER_WORKFLOW_DEFINITION,
   WORKFLOW_MAX_DEFINITION_BYTES,
+  WORKFLOW_MAX_LAYOUT_BYTES,
+  WorkflowLayoutSchema,
   type CreateWorkflowRequest,
   type GraphValidationSummary,
   type ListWorkflowsQuery,
@@ -16,10 +18,12 @@ import {
   type PublishWorkflowResponse,
   type UpdateWorkflowRequest,
   type WorkflowDetail,
+  type WorkflowLayout,
+  type WorkflowRunStatus,
   type WorkflowSummary,
   type WorkflowVersionSummary,
 } from '@flowforge/contracts';
-import type { Prisma } from '@flowforge/database';
+import { Prisma } from '@flowforge/database';
 import { computeWorkflowDigest, validateWorkflowGraph } from '@flowforge/engine';
 import { AuditService } from '../audit/audit.service';
 import { DatabaseService } from '../infrastructure/database/database.service';
@@ -30,6 +34,7 @@ interface WorkflowRowWithActiveVersion {
   name: string;
   description: string | null;
   draftDefinition: Prisma.JsonValue;
+  draftLayout: Prisma.JsonValue | null;
   draftRevision: number;
   activeVersionId: string | null;
   archivedAt: Date | null;
@@ -39,7 +44,21 @@ interface WorkflowRowWithActiveVersion {
   activeVersion: { version: number } | null;
 }
 
-function toSummary(row: WorkflowRowWithActiveVersion): WorkflowSummary {
+interface WorkflowRunRollup {
+  runCount: number;
+  latestRunStatus: WorkflowRunStatus | null;
+  latestRunAt: string | null;
+}
+
+function parseStoredLayout(raw: Prisma.JsonValue | null): WorkflowLayout | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const parsed = WorkflowLayoutSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+function toSummary(row: WorkflowRowWithActiveVersion, rollup?: WorkflowRunRollup): WorkflowSummary {
   return {
     id: row.id,
     workspaceId: row.workspaceId,
@@ -49,15 +68,19 @@ function toSummary(row: WorkflowRowWithActiveVersion): WorkflowSummary {
     activeVersionId: row.activeVersionId,
     activeVersionNumber: row.activeVersion?.version ?? null,
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    latestRunStatus: rollup?.latestRunStatus ?? null,
+    latestRunAt: rollup?.latestRunAt ?? null,
+    runCount: rollup?.runCount ?? 0,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
 
-function toDetail(row: WorkflowRowWithActiveVersion): WorkflowDetail {
+function toDetail(row: WorkflowRowWithActiveVersion, rollup?: WorkflowRunRollup): WorkflowDetail {
   return {
-    ...toSummary(row),
+    ...toSummary(row, rollup),
     draftDefinition: row.draftDefinition,
+    draftLayout: parseStoredLayout(row.draftLayout),
     createdByUserId: row.createdByUserId,
   };
 }
@@ -76,6 +99,36 @@ function assertDefinitionPayloadBounded(raw: unknown): void {
   }
 }
 
+function assertLayoutPayloadBounded(raw: unknown): void {
+  if (raw === null || raw === undefined) {
+    return;
+  }
+  let bytes: number;
+  try {
+    bytes = Buffer.byteLength(JSON.stringify(raw), 'utf8');
+  } catch {
+    throw new UnprocessableEntityException('Draft layout must be valid JSON.');
+  }
+  if (bytes > WORKFLOW_MAX_LAYOUT_BYTES) {
+    throw new UnprocessableEntityException(
+      `Draft layout exceeds maximum allowed size (${WORKFLOW_MAX_LAYOUT_BYTES} bytes).`,
+    );
+  }
+  const parsed = WorkflowLayoutSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new UnprocessableEntityException('Draft layout schema is invalid.');
+  }
+}
+
+function toPrismaNullableJson(
+  value: WorkflowLayout | Prisma.JsonValue | null | undefined,
+): Prisma.InputJsonValue | typeof Prisma.DbNull {
+  if (value === null || value === undefined) {
+    return Prisma.DbNull;
+  }
+  return value as Prisma.InputJsonValue;
+}
+
 @Injectable()
 export class WorkflowsService {
   constructor(
@@ -87,9 +140,21 @@ export class WorkflowsService {
     workspaceId: string,
     query: ListWorkflowsQuery,
   ): Promise<{ workflows: WorkflowSummary[]; pagination: PaginationMeta }> {
+    const statusFilter = query.status;
+    let statusWhere: Prisma.WorkflowWhereInput = {};
+    if (statusFilter === 'draft') {
+      statusWhere = { archivedAt: null, activeVersionId: null };
+    } else if (statusFilter === 'published') {
+      statusWhere = { archivedAt: null, activeVersionId: { not: null } };
+    } else if (statusFilter === 'archived') {
+      statusWhere = { archivedAt: { not: null } };
+    } else if (!query.includeArchived) {
+      statusWhere = { archivedAt: null };
+    }
+
     const where: Prisma.WorkflowWhereInput = {
       workspaceId,
-      ...(query.includeArchived ? {} : { archivedAt: null }),
+      ...statusWhere,
       ...(query.search
         ? {
             name: {
@@ -100,7 +165,8 @@ export class WorkflowsService {
         : {}),
     };
 
-    const rows = await this.database.getClient().workflow.findMany({
+    const db = this.database.getClient();
+    const rows = await db.workflow.findMany({
       where,
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
       take: query.limit + 1,
@@ -116,8 +182,46 @@ export class WorkflowsService {
     const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
     const nextCursor = hasMore ? (pageRows[pageRows.length - 1]?.id ?? null) : null;
 
+    const workflowIds = pageRows.map((r) => r.id);
+    const rollupMap = new Map<string, WorkflowRunRollup>();
+
+    if (workflowIds.length > 0) {
+      const counts = await db.workflowRun.groupBy({
+        by: ['workflowId'],
+        where: { workspaceId, workflowId: { in: workflowIds } },
+        _count: { _all: true },
+      });
+      for (const c of counts) {
+        rollupMap.set(c.workflowId, {
+          runCount: c._count._all,
+          latestRunStatus: null,
+          latestRunAt: null,
+        });
+      }
+
+      const latestRuns = await db.$queryRaw<
+        Array<{ workflow_id: string; status: WorkflowRunStatus; created_at: Date }>
+      >`
+        SELECT DISTINCT ON ("workflow_id") "workflow_id", "status", "created_at"
+        FROM "workflow_runs"
+        WHERE "workspace_id" = ${workspaceId}::uuid
+          AND "workflow_id" = ANY(${workflowIds}::uuid[])
+        ORDER BY "workflow_id", "created_at" DESC
+      `;
+      for (const lr of latestRuns) {
+        const existing = rollupMap.get(lr.workflow_id) ?? {
+          runCount: 0,
+          latestRunStatus: null,
+          latestRunAt: null,
+        };
+        existing.latestRunStatus = lr.status;
+        existing.latestRunAt = lr.created_at.toISOString();
+        rollupMap.set(lr.workflow_id, existing);
+      }
+    }
+
     return {
-      workflows: pageRows.map(toSummary),
+      workflows: pageRows.map((row) => toSummary(row, rollupMap.get(row.id))),
       pagination: {
         nextCursor,
         hasMore,
@@ -133,6 +237,7 @@ export class WorkflowsService {
   ): Promise<WorkflowDetail> {
     const draft = input.draftDefinition ?? DEFAULT_STARTER_WORKFLOW_DEFINITION;
     assertDefinitionPayloadBounded(draft);
+    assertLayoutPayloadBounded(input.draftLayout);
 
     return this.database.getClient().$transaction(async (tx) => {
       const created = await tx.workflow.create({
@@ -141,6 +246,7 @@ export class WorkflowsService {
           name: input.name,
           description: input.description ?? null,
           draftDefinition: draft as unknown as Prisma.InputJsonValue,
+          draftLayout: toPrismaNullableJson(input.draftLayout),
           draftRevision: 1,
           createdByUserId: actorUserId,
         },
@@ -189,6 +295,9 @@ export class WorkflowsService {
     if (input.draftDefinition !== undefined) {
       assertDefinitionPayloadBounded(input.draftDefinition);
     }
+    if (input.draftLayout !== undefined) {
+      assertLayoutPayloadBounded(input.draftLayout);
+    }
 
     return this.database.getClient().$transaction(async (tx) => {
       const existing = await tx.workflow.findFirst({
@@ -218,6 +327,9 @@ export class WorkflowsService {
           ...(input.draftDefinition !== undefined
             ? { draftDefinition: input.draftDefinition as Prisma.InputJsonValue }
             : {}),
+          ...(input.draftLayout !== undefined
+            ? { draftLayout: toPrismaNullableJson(input.draftLayout) }
+            : {}),
           draftRevision: { increment: 1 },
         },
       });
@@ -242,6 +354,8 @@ export class WorkflowsService {
         metadata: {
           previousRevision: input.expectedDraftRevision,
           newRevision: updated.draftRevision,
+          updatedLayout: input.draftLayout !== undefined,
+          updatedDefinition: input.draftDefinition !== undefined,
         },
       });
 
@@ -297,7 +411,13 @@ export class WorkflowsService {
     return this.database.getClient().$transaction(async (tx) => {
       const source = await tx.workflow.findFirst({
         where: { id: workflowId, workspaceId },
-        select: { id: true, name: true, description: true, draftDefinition: true },
+        select: {
+          id: true,
+          name: true,
+          description: true,
+          draftDefinition: true,
+          draftLayout: true,
+        },
       });
 
       if (!source) {
@@ -311,6 +431,7 @@ export class WorkflowsService {
           name: copyName,
           description: source.description,
           draftDefinition: source.draftDefinition as Prisma.InputJsonValue,
+          draftLayout: toPrismaNullableJson(source.draftLayout),
           draftRevision: 1,
           createdByUserId: actorUserId,
         },
@@ -375,6 +496,7 @@ export class WorkflowsService {
           workspaceId: true,
           name: true,
           draftDefinition: true,
+          draftLayout: true,
           draftRevision: true,
           archivedAt: true,
         },
@@ -408,6 +530,7 @@ export class WorkflowsService {
       });
 
       const nextVersion = (latest?.version ?? 0) + 1;
+      // Canonical digest hashes ONLY the executable definition, never presentation layout.
       const digest = computeWorkflowDigest(workflow.draftDefinition);
 
       const createdVersion = await tx.workflowVersion.create({
@@ -416,6 +539,7 @@ export class WorkflowsService {
           workflowId,
           version: nextVersion,
           definition: workflow.draftDefinition as Prisma.InputJsonValue,
+          layout: toPrismaNullableJson(workflow.draftLayout),
           digest,
           publishedByUserId: actorUserId,
         },
@@ -451,6 +575,7 @@ export class WorkflowsService {
           publishedByUserId: createdVersion.publishedByUserId,
           publishedAt: createdVersion.publishedAt.toISOString(),
           definition: createdVersion.definition,
+          layout: parseStoredLayout(createdVersion.layout),
         },
         validation,
         workflow: toDetail(updatedWorkflow),
@@ -487,7 +612,38 @@ export class WorkflowsService {
         publishedByUserId: row.publishedByUserId,
         publishedAt: row.publishedAt.toISOString(),
         definition: row.definition,
+        layout: parseStoredLayout(row.layout),
       })),
+    };
+  }
+
+  async getVersionById(
+    workspaceId: string,
+    workflowId: string,
+    versionId: string,
+  ): Promise<WorkflowVersionSummary> {
+    const row = await this.database.getClient().workflowVersion.findFirst({
+      where: {
+        id: versionId,
+        workspaceId,
+        workflowId,
+      },
+    });
+
+    if (!row) {
+      throw new NotFoundException('Workflow version not found.');
+    }
+
+    return {
+      id: row.id,
+      workspaceId: row.workspaceId,
+      workflowId: row.workflowId,
+      version: row.version,
+      digest: row.digest,
+      publishedByUserId: row.publishedByUserId,
+      publishedAt: row.publishedAt.toISOString(),
+      definition: row.definition,
+      layout: parseStoredLayout(row.layout),
     };
   }
 }

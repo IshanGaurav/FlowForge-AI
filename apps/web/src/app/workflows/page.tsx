@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { Archive, Copy, ExternalLink, Plus, Search } from 'lucide-react';
-import type { WorkflowSummary } from '@flowforge/contracts';
+import { useRouter } from 'next/navigation';
+import { Archive, Copy, ExternalLink, GitBranch, Plus, Search } from 'lucide-react';
+import type { WorkflowListStatusFilter, WorkflowSummary } from '@flowforge/contracts';
 import { apiWorkflows, ApiClientError } from '@/lib/api-client';
 import { useAuth } from '@/lib/auth-context';
 import { AppShell } from '@/components/app-shell';
@@ -13,19 +14,37 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
+function runStatusVariant(status: string | null | undefined) {
+  switch (status) {
+    case 'SUCCEEDED':
+      return 'teal' as const;
+    case 'FAILED':
+      return 'rose' as const;
+    case 'RUNNING':
+    case 'QUEUED':
+    case 'CANCEL_REQUESTED':
+      return 'amber' as const;
+    default:
+      return 'neutral' as const;
+  }
+}
+
 export default function WorkflowsPage() {
+  const router = useRouter();
   const { user, activeWorkspace, csrfToken, can, handleSessionExpired } = useAuth();
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [search, setSearch] = useState('');
-  const [includeArchived, setIncludeArchived] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<WorkflowListStatusFilter>('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [newName, setNewName] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [creating, setCreating] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<WorkflowSummary | null>(null);
+  const [archiving, setArchiving] = useState(false);
 
   const loadWorkflows = useCallback(
     async (appendCursor?: string) => {
@@ -43,7 +62,8 @@ export default function WorkflowsPage() {
         const res = await apiWorkflows.list(activeWorkspace.id, {
           limit: 20,
           search: search.trim() || undefined,
-          includeArchived,
+          status: statusFilter,
+          includeArchived: statusFilter === 'archived' || statusFilter === 'all',
           cursor: appendCursor,
         });
         setWorkflows((prev) => (appendCursor ? [...prev, ...res.workflows] : res.workflows));
@@ -59,7 +79,7 @@ export default function WorkflowsPage() {
         setLoading(false);
       }
     },
-    [activeWorkspace, search, includeArchived, handleSessionExpired],
+    [activeWorkspace, search, statusFilter, handleSessionExpired],
   );
 
   useEffect(() => {
@@ -72,7 +92,7 @@ export default function WorkflowsPage() {
     setError(null);
     setCreating(true);
     try {
-      await apiWorkflows.create(
+      const created = await apiWorkflows.create(
         activeWorkspace.id,
         {
           name: newName.trim(),
@@ -82,7 +102,7 @@ export default function WorkflowsPage() {
       );
       setNewName('');
       setNewDescription('');
-      await loadWorkflows();
+      router.push(`/workflows/${created.id}`);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Failed to create workflow.');
     } finally {
@@ -101,14 +121,18 @@ export default function WorkflowsPage() {
     }
   };
 
-  const handleArchive = async (workflowId: string) => {
-    if (!activeWorkspace || !csrfToken) return;
+  const confirmArchive = async () => {
+    if (!activeWorkspace || !csrfToken || !archiveTarget) return;
+    setArchiving(true);
     setError(null);
     try {
-      await apiWorkflows.archive(activeWorkspace.id, workflowId, csrfToken);
+      await apiWorkflows.archive(activeWorkspace.id, archiveTarget.id, csrfToken);
+      setArchiveTarget(null);
       await loadWorkflows();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Failed to archive workflow.');
+    } finally {
+      setArchiving(false);
     }
   };
 
@@ -136,10 +160,9 @@ export default function WorkflowsPage() {
         {can('workflows:write') && (
           <Card>
             <CardHeader>
-              <CardTitle>Create Draft Workflow</CardTitle>
+              <CardTitle>New Workflow</CardTitle>
               <CardDescription>
-                Provisions a starter draft definition ready for DAG validation, immutable version
-                publishing, and Phase 4 deterministic workflow execution.
+                Create a draft workflow and open it directly in the visual builder.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -155,7 +178,7 @@ export default function WorkflowsPage() {
                     maxLength={120}
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
-                    placeholder="e.g. GitHub Issue Triage"
+                    placeholder="e.g. Incident Triage Pipeline"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -165,7 +188,7 @@ export default function WorkflowsPage() {
                     maxLength={1000}
                     value={newDescription}
                     onChange={(e) => setNewDescription(e.target.value)}
-                    placeholder="Short purpose note"
+                    placeholder="Brief workflow purpose"
                   />
                 </div>
                 <Button type="submit" disabled={creating || newName.trim().length === 0}>
@@ -188,15 +211,22 @@ export default function WorkflowsPage() {
               className="pl-9"
             />
           </div>
-          <label className="inline-flex items-center gap-2 text-xs text-[#cbd5e1] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeArchived}
-              onChange={(e) => setIncludeArchived(e.target.checked)}
-              className="rounded border-[#263042] bg-[#0c0f14]"
-            />
-            Include archived
-          </label>
+          <div className="flex items-center gap-2">
+            <Label htmlFor="wf-status-filter" className="text-xs text-[#94a3b8]">
+              Status
+            </Label>
+            <select
+              id="wf-status-filter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as WorkflowListStatusFilter)}
+              className="h-9 rounded-md border border-[#263042] bg-[#0c0f14] px-2.5 text-xs text-[#eef2f7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f59e0b]/70"
+            >
+              <option value="all">All</option>
+              <option value="draft">Draft only</option>
+              <option value="published">Published</option>
+              <option value="archived">Archived</option>
+            </select>
+          </div>
         </div>
 
         {error && (
@@ -212,16 +242,20 @@ export default function WorkflowsPage() {
           <CardHeader>
             <CardTitle>Workspace Workflows ({workflows.length})</CardTitle>
             <CardDescription>
-              Real database-backed drafts and immutable published version references.
+              Draft revisions, immutable published versions, and real execution rollups.
             </CardDescription>
           </CardHeader>
           <CardContent>
             {loading ? (
               <p className="text-sm text-[#94a3b8]">Loading workflows...</p>
             ) : workflows.length === 0 ? (
-              <p className="text-sm text-[#94a3b8]">
-                No workflows found. {can('workflows:write') ? 'Create your first draft above.' : ''}
-              </p>
+              <div className="flex flex-col items-center gap-2 py-8 text-center">
+                <GitBranch className="h-6 w-6 text-[#475569]" />
+                <p className="text-sm text-[#94a3b8]">
+                  No workflows match this filter.{' '}
+                  {can('workflows:write') ? 'Create a draft above to get started.' : ''}
+                </p>
+              </div>
             ) : (
               <div className="space-y-2.5">
                 {workflows.map((wf) => (
@@ -251,13 +285,30 @@ export default function WorkflowsPage() {
                       {wf.description && (
                         <p className="truncate text-xs text-[#94a3b8]">{wf.description}</p>
                       )}
+                      <div className="flex flex-wrap items-center gap-3 pt-0.5 text-[11px] text-[#64748b]">
+                        <span className="font-mono-tech">
+                          Updated {new Date(wf.updatedAt).toLocaleString()}
+                        </span>
+                        {typeof wf.runCount === 'number' && wf.runCount > 0 ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span>{wf.runCount} run(s)</span>
+                            {wf.latestRunStatus && (
+                              <Badge variant={runStatusVariant(wf.latestRunStatus)}>
+                                {wf.latestRunStatus}
+                              </Badge>
+                            )}
+                          </span>
+                        ) : (
+                          <span>No runs yet</span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
                       <Link href={`/workflows/${wf.id}`}>
                         <Button variant="secondary" size="sm">
                           <ExternalLink className="h-3.5 w-3.5" />
-                          Open
+                          Open Studio
                         </Button>
                       </Link>
                       {can('workflows:write') && (
@@ -271,11 +322,7 @@ export default function WorkflowsPage() {
                         </Button>
                       )}
                       {can('workflows:archive') && !wf.archivedAt && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void handleArchive(wf.id)}
-                        >
+                        <Button variant="outline" size="sm" onClick={() => setArchiveTarget(wf)}>
                           <Archive className="h-3.5 w-3.5" />
                           Archive
                         </Button>
@@ -300,6 +347,39 @@ export default function WorkflowsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {archiveTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Archive workflow confirmation"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <Card className="w-full max-w-md">
+            <CardHeader>
+              <CardTitle>Archive Workflow?</CardTitle>
+              <CardDescription>
+                Archiving <strong>{archiveTarget.name}</strong> prevents new edits and executions
+                while preserving all published versions and historical execution records.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setArchiveTarget(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="outline"
+                className="border-[#f43f5e]/50 text-[#fda4af] hover:bg-[#f43f5e]/15"
+                disabled={archiving}
+                onClick={() => void confirmArchive()}
+              >
+                <Archive className="h-3.5 w-3.5" />
+                {archiving ? 'Archiving...' : 'Archive Workflow'}
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+      )}
     </AppShell>
   );
 }

@@ -21,6 +21,7 @@ import {
   UpdateWorkflowSchema,
   ValidateWorkflowRequestSchema,
   WorkflowIdSchema,
+  WorkflowVersionIdSchema,
   type GraphValidationSummary,
   type PaginationMeta,
   type PublishWorkflowResponse,
@@ -187,5 +188,23 @@ export class WorkflowsController {
   ): Promise<{ versions: WorkflowVersionSummary[] }> {
     const workflowId = parseZodInput(WorkflowIdSchema, id, 'Invalid workflow ID');
     return this.workflowsService.listVersions(req.workspaceMembership!.workspaceId, workflowId);
+  }
+
+  @Get(':id/versions/:vid')
+  @UseGuards(WorkspacePermissionGuard)
+  @RequirePermission('workflows:read')
+  @ApiOperation({ summary: 'Read a specific immutable published workflow version and its layout' })
+  async getVersion(
+    @Param('id') id: string,
+    @Param('vid') vid: string,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<WorkflowVersionSummary> {
+    const workflowId = parseZodInput(WorkflowIdSchema, id, 'Invalid workflow ID');
+    const versionId = parseZodInput(WorkflowVersionIdSchema, vid, 'Invalid workflow version ID');
+    return this.workflowsService.getVersionById(
+      req.workspaceMembership!.workspaceId,
+      workflowId,
+      versionId,
+    );
   }
 }

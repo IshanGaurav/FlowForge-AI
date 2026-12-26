@@ -1147,16 +1147,18 @@ describe('Custom Durable Execution Engine, Outbox, Recovery & Cancellation (inte
     const finalRun = await prisma.workflowRun.findUniqueOrThrow({ where: { id: run.id } });
     const finalStart = await prisma.nodeRun.findUniqueOrThrow({ where: { id: startNode.id } });
 
-    if (cancelRes.cancelOutcome === 'cancel_requested') {
+    if (commitRes.status === 'cancelled') {
       // Cancel won the row lock first: completion MUST observe CANCEL_REQUESTED and cancel.
-      expect(commitRes.status).toBe('cancelled');
+      expect(cancelRes.cancelOutcome).toBe('cancel_requested');
       expect(finalStart.status).toBe('CANCELLED');
       expect(finalRun.stopReason).toBe('USER_CANCELLED');
     } else {
-      // Completion won the row lock first: cancel MUST NOT overwrite completed state.
+      // Completion of `start` won the row lock first: `start` succeeds, and because `end`
+      // is still non-terminal, cooperative cancel records CANCEL_REQUESTED / USER_CANCELLED.
       expect(commitRes.status).toBe('completed');
       expect(finalStart.status).toBe('SUCCEEDED');
-      expect(finalRun.stopReason).toBeNull();
+      expect(finalRun.status).toBe('CANCEL_REQUESTED');
+      expect(finalRun.stopReason).toBe('USER_CANCELLED');
     }
   });
 });

@@ -19,6 +19,7 @@ import {
   UpdateMemberRoleSchema,
   UpdateWorkspaceSchema,
   UserIdSchema,
+  type WorkspaceDashboardSummary,
   type WorkspaceDetail,
   type WorkspaceMember,
 } from '@flowforge/contracts';
@@ -60,6 +61,14 @@ export class WorkspacesController {
   async getOne(@Req() req: AuthenticatedRequest): Promise<WorkspaceDetail> {
     const membership = req.workspaceMembership!;
     return this.workspacesService.getWorkspace(membership.workspaceId, membership.role);
+  }
+
+  @Get(':wid/dashboard')
+  @UseGuards(WorkspacePermissionGuard)
+  @RequirePermission('workspace:read')
+  @ApiOperation({ summary: 'Read real PostgreSQL-aggregated workspace dashboard summary' })
+  async getDashboard(@Req() req: AuthenticatedRequest): Promise<WorkspaceDashboardSummary> {
+    return this.workspacesService.getDashboardSummary(req.workspaceMembership!.workspaceId);
   }
 
   @Patch(':wid')

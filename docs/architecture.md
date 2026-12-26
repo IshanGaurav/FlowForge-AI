@@ -1,6 +1,6 @@
-# FlowForge AI — Architecture (Phase 4 Baseline)
+# FlowForge AI — Architecture (Phase 5 Baseline)
 
-This document aligns the implemented Phase 4 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
+This document aligns the implemented Phase 5 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
 
 ## 1. System Topology
 

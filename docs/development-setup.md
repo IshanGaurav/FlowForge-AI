@@ -82,6 +82,10 @@ pnpm test
 pnpm test:integration
 pnpm queue:smoke
 
+# Reproducible Playwright E2E tests (requires running web, api, worker, scheduler stack)
+pnpm exec playwright install chromium   # one-time on fresh hosts
+pnpm test:e2e
+
 # Production build of all packages and apps
 pnpm build
 ```
