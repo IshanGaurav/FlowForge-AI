@@ -5,6 +5,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   ReconciliationLogEntrySchema,
@@ -36,8 +37,10 @@ import {
   resolveAfterApprovalSkipped,
   resolveAfterNodeSuccess,
 } from '@flowforge/engine';
+import { withSpan } from '@flowforge/telemetry';
 import { AuditService } from '../audit/audit.service';
 import { DatabaseService } from '../infrastructure/database/database.service';
+import { MetricsService } from '../metrics/metrics.service';
 
 interface ApprovalRowWithRelations {
   id: string;
@@ -138,6 +141,7 @@ export class ApprovalsService {
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(AuditService) private readonly auditService: AuditService,
+    @Optional() @Inject(MetricsService) private readonly metricsService?: MetricsService,
   ) {}
 
   async listApprovals(
@@ -973,16 +977,43 @@ export class ApprovalsService {
       };
     });
 
-    if (txOutcome.kind === 'forbidden') {
-      throw new ForbiddenException(txOutcome.message);
-    }
-    if (txOutcome.kind === 'not_found') {
-      throw new NotFoundException('Approval not found.');
-    }
-    if (txOutcome.kind === 'conflict') {
-      throw new ConflictException(txOutcome.message);
-    }
+    return withSpan(
+      'approval.decide',
+      {
+        tracerName: '@flowforge/api',
+        attributes: {
+          'flowforge.approval.decision': input.decision,
+        },
+      },
+      async () => {
+        if (txOutcome.kind === 'forbidden') {
+          throw new ForbiddenException(txOutcome.message);
+        }
+        if (txOutcome.kind === 'not_found') {
+          throw new NotFoundException('Approval not found.');
+        }
+        if (txOutcome.kind === 'conflict') {
+          throw new ConflictException(txOutcome.message);
+        }
 
-    return { approval: txOutcome.approval, runStatus: txOutcome.runStatus };
+        const outcomeLabel = txOutcome.approval.status.toLowerCase();
+        this.metricsService?.metrics.approvalsDecidedTotal
+          .labels(input.decision, outcomeLabel)
+          .inc();
+        if (txOutcome.approval.decidedAt && txOutcome.approval.createdAt) {
+          const waitSec = Math.max(
+            0,
+            (new Date(txOutcome.approval.decidedAt).getTime() -
+              new Date(txOutcome.approval.createdAt).getTime()) /
+              1000,
+          );
+          this.metricsService?.metrics.approvalWaitDurationSeconds
+            .labels(input.decision)
+            .observe(waitSec);
+        }
+
+        return { approval: txOutcome.approval, runStatus: txOutcome.runStatus };
+      },
+    );
   }
 }

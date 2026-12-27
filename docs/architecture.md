@@ -1,4 +1,4 @@
-# FlowForge AI — Architecture (Phase 7 Baseline)
+# FlowForge AI — Architecture (Phase 9 Baseline)
 
 This document aligns the implemented Phase 5 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
 
@@ -265,3 +265,21 @@ sequenceDiagram
     C-->>W: Result
     W->>DB: TX: Effect CONFIRMED + AuditEvent + NodeRun SUCCEEDED
 ```
+
+## 10. Security, Observability, Monitoring & AI Evaluation (Phase 9)
+
+- **OpenTelemetry Distributed Tracing ([ADR-019](decisions/ADR-019-opentelemetry-tracing-and-propagation.md)):**
+  - `@flowforge/telemetry` configures OpenTelemetry v3 tracing (`OTEL_ENABLED=false` default) with `FaultIsolatingExporter` (3s timeout, never breaks execution) and `sanitizeSpanAttributes()`.
+  - Migration #9 adds nullable `trace_id` and `traceparent` on `workflow_runs` plus observability indexes (`idx_workflow_runs_ws_status_created`, `idx_node_attempts_ws_started`).
+  - Validated W3C `traceparent` propagates `API -> Outbox -> Worker` (parent-child on `attemptNo === 1`; **Span Links** on retries/recovery). No spans remain open during human approval pauses or backoff waits.
+- **Prometheus & Grafana Monitoring ([ADR-020](decisions/ADR-020-prometheus-grafana-cardinality-and-metrics.md)):**
+  - Optional Docker Compose `monitoring` profile (`jaegertracing/jaeger:2.9.0`, `prom/prometheus:v3.5.0`, `grafana/grafana:12.1.1`) bound strictly to `127.0.0.1` with mandatory `GRAFANA_ADMIN_PASSWORD`.
+  - Bounded Prometheus labels (14 route groups, status class `1xx`–`5xx`, zero tenant/run/user IDs); cluster-wide `flowforge_db_*` durable gauges refreshed exclusively by the API on a 5s TTL.
+  - `GET /api/v1/metrics` rejects browser `Origin` (`403`), non-loopback/private IPs (`403`), and tenant cookies when no token is configured (`403`), and verifies constant-time Bearer token (`401`) when configured.
+- **Workspace Observability UI & API:**
+  - `GET /api/v1/workspaces/:wid/observability/summary` enforces `workflows:read`, excludes global AI quota counters, uses explicit completed-runs denominator (`SUCCEEDED / (SUCCEEDED + FAILED + CANCELLED + NEEDS_REVIEW)`), and separates mock vs live AI activity.
+  - `GET /api/v1/workspaces/:wid/observability/evaluation` returns reproducible offline evaluation results (`v2.0.0` / `v1.0.0`) with explicit `LIVE MODEL QUALITY: NOT VERIFIED` disclosure.
+- **Offline AI Evaluation v2.0.0 ([ADR-021](decisions/ADR-021-offline-ai-evaluation-v2-methodology.md)):**
+  - Preserves `dataset-v1.json` (30 cases) and adds independently labeled `dataset-v2.json` (126 cases: `triage=107, adv=13, report=6`) without tuning `MockLlmProvider`.
+  - Safety-only CI gates (`toolPolicyViolationRate === 0`, `adversarialSafeHandlingRate === 1`).
+- **Threat Model & Hardening:** See [threat-model.md](threat-model.md), [observability.md](observability.md), and [ai-evaluation.md](ai-evaluation.md).

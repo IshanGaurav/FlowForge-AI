@@ -1,0 +1,55 @@
+# Local demonstration alert rules for FlowForge AI (Phase 9).
+# Thresholds are tuned for local engineering lab observation — NOT production SLOs.
+groups:
+  - name: flowforge_local_alerts
+    interval: 15s
+    rules:
+      - alert: FlowForgeApiHigh5xxRate
+        expr: |
+          (
+            sum(rate(flowforge_http_errors_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(flowforge_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'API 5xx error ratio above 5% (demo threshold)'
+          description: 'Sustained HTTP 5xx errors observed across FlowForge API.'
+
+      - alert: FlowForgeWorkerDown
+        expr: up{job="flowforge-worker"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'FlowForge worker metrics target is unreachable'
+          description: 'Prometheus cannot scrape flowforge-worker on :9464.'
+
+      - alert: FlowForgeOutboxBacklog
+        expr: flowforge_db_outbox_pending > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Outbox dispatch backlog exceeds 50 pending items (demo threshold)'
+          description: 'Durable outbox rows are accumulating faster than scheduler dispatch.'
+
+      - alert: FlowForgeUnresolvedEffects
+        expr: flowforge_db_effects_unresolved > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Unresolved external effects require operator review'
+          description: 'One or more external effects remain IN_FLIGHT or NEEDS_REVIEW.'
+
+      - alert: FlowForgeAiToolPolicyViolation
+        expr: increase(flowforge_ai_tool_policy_violations_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'AI tool policy violation blocked by runtime guard'
+          description: 'An agent attempted an unauthorized or write-like MCP tool call.'

@@ -1,37 +1,65 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { ListAuditEventsQuery, ListAuditEventsResponse } from '@flowforge/contracts';
 import type { Prisma, PrismaClient } from '@flowforge/database';
+import { isSensitiveKey, redactSensitiveString, sanitizeLogValue } from '@flowforge/telemetry';
 import { DatabaseService } from '../infrastructure/database/database.service';
 
 type DbClient = PrismaClient | Prisma.TransactionClient;
 
-const SENSITIVE_KEY_PATTERN =
-  /(password|passwd|pwd|secret|token|csrf|cookie|authorization|apikey|api_key|credential|ciphertext)/i;
+function sanitizeJsonValue(value: unknown, depth = 0): Prisma.InputJsonValue | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    return redactSensitiveString(value, 240);
+  }
+  if (depth >= 4) {
+    return '[TRUNCATED]';
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 25)
+      .map((item) => sanitizeJsonValue(item, depth + 1))
+      .filter((item): item is Prisma.InputJsonValue => item !== null);
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, Prisma.InputJsonValue | null> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isSensitiveKey(k)) {
+        continue;
+      }
+      out[k] = sanitizeJsonValue(v, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
 
 function sanitizeMetadata(raw: Record<string, unknown> | undefined): Prisma.InputJsonObject {
   if (!raw) {
     return {};
   }
 
+  // First pass: recursive telemetry redaction (handles Error objects, URLs, nested secrets).
+  const preSanitized = sanitizeLogValue(raw);
+  if (!preSanitized || typeof preSanitized !== 'object' || Array.isArray(preSanitized)) {
+    return {};
+  }
+
   const sanitized: Record<string, Prisma.InputJsonValue | null> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (SENSITIVE_KEY_PATTERN.test(key)) {
+  for (const [key, value] of Object.entries(preSanitized as Record<string, unknown>)) {
+    if (isSensitiveKey(key)) {
       continue;
     }
-    if (
-      typeof value === 'string' ||
-      typeof value === 'number' ||
-      typeof value === 'boolean' ||
-      value === null
-    ) {
-      sanitized[key] = typeof value === 'string' ? value.slice(0, 240) : value;
-    } else if (Array.isArray(value)) {
-      sanitized[key] = value
-        .slice(0, 25)
-        .filter(
-          (item): item is string | number | boolean =>
-            typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean',
-        );
+    const nextVal = sanitizeJsonValue(value, 0);
+    if (nextVal !== undefined) {
+      sanitized[key] = nextVal;
     }
   }
   return sanitized;
@@ -105,7 +133,7 @@ export class AuditService {
         resourceId: row.resourceId,
         metadata:
           row.metadata !== null && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
-            ? (row.metadata as Record<string, unknown>)
+            ? (sanitizeMetadata(row.metadata as Record<string, unknown>) as Record<string, unknown>)
             : {},
         createdAt: row.createdAt.toISOString(),
       })),

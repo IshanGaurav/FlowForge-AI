@@ -10,11 +10,18 @@ import {
   initializeRunGraph,
   validateWorkflowGraph,
 } from '@flowforge/engine';
-import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
+import {
+  getActiveTraceContext,
+  sanitizeErrorMessage,
+  withSpan,
+  type FlowForgeMetrics,
+  type Logger,
+} from '@flowforge/telemetry';
 
 export interface ScheduleTriggerServiceOptions {
   readonly prisma: PrismaClient;
   readonly logger: Logger;
+  readonly metrics?: FlowForgeMetrics;
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -39,10 +46,12 @@ function isUniqueConstraintError(error: unknown): boolean {
 export class ScheduleTriggerService {
   private readonly prisma: PrismaClient;
   private readonly logger: Logger;
+  private readonly metrics?: FlowForgeMetrics;
 
   constructor(options: ScheduleTriggerServiceOptions) {
     this.prisma = options.prisma;
     this.logger = options.logger;
+    this.metrics = options.metrics;
   }
 
   async processDueSchedules(batchSize = 20): Promise<{
@@ -165,29 +174,42 @@ export class ScheduleTriggerService {
             }
 
             try {
-              await createWorkflowRunInTx(tx, {
-                workspaceId: trigger.workspaceId,
-                workflowId: trigger.workflowId,
-                workflowVersionId: trigger.workflowVersion.id,
-                workflowVersionNumber: trigger.workflowVersion.version,
-                triggerType: 'SCHEDULE',
-                triggerId: trigger.id,
-                triggerOccurrenceKey: occurrenceKey,
-                actorType: 'SYSTEM_SCHEDULE',
-                input: {
-                  ...cfgParsed.data.defaultInput,
-                  scheduledFor: occDate.toISOString(),
-                  triggerId: trigger.id,
+              await withSpan(
+                'scheduler.schedule_trigger',
+                {
+                  tracerName: '@flowforge/scheduler',
+                  attributes: { 'flowforge.trigger.type': 'SCHEDULE' },
                 },
-                triggerNodeId: graphInit.triggerNodeId,
-                nodes: graphInit.nodes,
-                edges: graphInit.edges,
-                eventExtra: {
-                  scheduledFor: occDate.toISOString(),
-                  skippedCatchUpCount: skippedCount,
+                async () => {
+                  const activeTrace = getActiveTraceContext();
+                  await createWorkflowRunInTx(tx, {
+                    workspaceId: trigger.workspaceId,
+                    workflowId: trigger.workflowId,
+                    workflowVersionId: trigger.workflowVersion.id,
+                    workflowVersionNumber: trigger.workflowVersion.version,
+                    triggerType: 'SCHEDULE',
+                    triggerId: trigger.id,
+                    triggerOccurrenceKey: occurrenceKey,
+                    actorType: 'SYSTEM_SCHEDULE',
+                    input: {
+                      ...cfgParsed.data.defaultInput,
+                      scheduledFor: occDate.toISOString(),
+                      triggerId: trigger.id,
+                    },
+                    triggerNodeId: graphInit.triggerNodeId,
+                    nodes: graphInit.nodes,
+                    edges: graphInit.edges,
+                    traceId: activeTrace?.traceId ?? null,
+                    traceparent: activeTrace?.traceparent ?? null,
+                    eventExtra: {
+                      scheduledFor: occDate.toISOString(),
+                      skippedCatchUpCount: skippedCount,
+                    },
+                  });
                 },
-              });
+              );
               createdForTrigger += 1;
+              this.metrics?.workflowRunsStartedTotal.labels('SCHEDULE').inc();
             } catch (err) {
               if (!isUniqueConstraintError(err)) {
                 throw err;

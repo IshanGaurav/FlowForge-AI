@@ -57,9 +57,11 @@ import {
   planCooperativeCancellation,
   validateWorkflowGraph,
 } from '@flowforge/engine';
+import { getActiveTraceContext } from '@flowforge/telemetry';
 import { AuditService } from '../audit/audit.service';
 import { ApiConfigService } from '../config/api-config.service';
 import { DatabaseService } from '../infrastructure/database/database.service';
+import { MetricsService } from '../metrics/metrics.service';
 
 interface RunRowWithRelations {
   id: string;
@@ -76,6 +78,7 @@ interface RunRowWithRelations {
   status: WorkflowRunStatus;
   idempotencyKey: string | null;
   requestFingerprint: string | null;
+  traceId?: string | null;
   parentRunId: string | null;
   stopReason: string | null;
   errorCode: string | null;
@@ -112,6 +115,7 @@ function toRunSummary(row: RunRowWithRelations): WorkflowRunSummary {
     actorType: row.actorType,
     status: row.status,
     idempotencyKey: row.idempotencyKey,
+    traceId: row.traceId ?? null,
     parentRunId: row.parentRunId,
     stopReason: row.stopReason,
     errorCode: row.errorCode,
@@ -225,6 +229,7 @@ export class RunsService {
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(ApiConfigService) private readonly config: ApiConfigService,
     @Inject(AuditService) private readonly auditService: AuditService,
+    @Inject(MetricsService) private readonly metricsService?: MetricsService,
   ) {}
 
   /**
@@ -460,7 +465,12 @@ export class RunsService {
       triggerNodeId: graphInit.triggerNodeId,
       nodes: graphInit.nodes,
       edges: graphInit.edges,
+      traceId: getActiveTraceContext()?.traceId ?? null,
+      traceparent: getActiveTraceContext()?.traceparent ?? null,
     });
+    this.metricsService?.metrics.workflowRunsStartedTotal
+      .labels(params.parentRunId ? 'RERUN' : 'MANUAL')
+      .inc();
 
     await this.auditService.record(tx, {
       workspaceId: params.workspaceId,

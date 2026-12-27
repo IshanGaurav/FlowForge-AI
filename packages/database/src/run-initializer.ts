@@ -33,6 +33,8 @@ export interface CreateWorkflowRunInTxParams {
   readonly triggerNodeId: string;
   readonly nodes: readonly InitialNodeRunSpec[];
   readonly edges: readonly InitialEdgeRunSpec[];
+  readonly traceId?: string | null;
+  readonly traceparent?: string | null;
   readonly eventExtra?: Record<string, unknown>;
 }
 
@@ -67,6 +69,8 @@ export async function createWorkflowRunInTx(
       idempotencyKey: params.idempotencyKey ?? null,
       requestFingerprint: params.requestFingerprint ?? null,
       parentRunId: params.parentRunId ?? null,
+      traceId: params.traceId ?? null,
+      traceparent: params.traceparent ?? null,
     },
     include: {
       workflow: { select: { name: true } },

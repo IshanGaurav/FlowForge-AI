@@ -31,12 +31,23 @@ export function buildWorkflowNodeJobId(nodeRunId: string, dispatchGeneration: nu
  * session data, and full workflow inputs. Workers always reload authoritative state
  * from PostgreSQL.
  */
+export const TraceparentSchema = z
+  .string()
+  .regex(/^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/, 'Invalid W3C traceparent header')
+  .refine(
+    (v) =>
+      v.slice(3, 35) !== '00000000000000000000000000000000' &&
+      v.slice(36, 52) !== '0000000000000000',
+    'Traceparent must not use all-zero trace or span IDs',
+  );
+
 export const WorkflowNodeJobPayloadSchema = z
   .object({
     workspaceId: UuidSchema,
     runId: UuidSchema,
     nodeRunId: UuidSchema,
     dispatchGeneration: z.number().int().min(1),
+    traceparent: TraceparentSchema.optional(),
   })
   .strict();
 
@@ -118,6 +129,7 @@ export const WorkflowRunSummarySchema = z.object({
   actorType: z.string().optional(),
   status: WorkflowRunStatusSchema,
   idempotencyKey: z.string().nullable(),
+  traceId: z.string().nullable().optional(),
   parentRunId: UuidSchema.nullable(),
   stopReason: z.string().nullable(),
   errorCode: z.string().nullable(),

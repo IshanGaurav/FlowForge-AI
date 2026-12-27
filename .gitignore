@@ -24,6 +24,7 @@ packages/agent/eval-reports/
 *.crt
 *.p12
 *.pfx
+infra/monitoring/prometheus/.metrics_scrape_token
 
 # Logs & temp files
 logs/

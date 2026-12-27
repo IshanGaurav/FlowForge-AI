@@ -1,0 +1,100 @@
+{
+  "uid": "flowforge-platform-overview",
+  "title": "FlowForge AI — Platform Overview",
+  "tags": ["flowforge", "phase9", "api", "engine"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "HTTP Requests (Total)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "sum(flowforge_http_requests_total)", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Worker Jobs",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "sum(flowforge_worker_active_jobs)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Outbox Pending (DB)",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "max(flowforge_db_outbox_pending)", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Stale Fence Rejections",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "sum(flowforge_stale_fence_rejections_total)", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "API Request Rate by Route Group",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (route_group) (rate(flowforge_http_requests_total[1m]))",
+          "legendFormat": "{{route_group}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "API Latency p95 (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(flowforge_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Node Executions by Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (status) (flowforge_node_executions_total)",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Outbox Dispatch Delay p95 (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(flowforge_outbox_dispatch_delay_seconds_bucket[5m])))",
+          "legendFormat": "outbox p95",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

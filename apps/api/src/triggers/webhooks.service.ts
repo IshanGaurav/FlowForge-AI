@@ -21,10 +21,12 @@ import {
 import { CredentialCipher, ValkeyConnectorQuota } from '@flowforge/connectors';
 import { Prisma, createWorkflowRunInTx } from '@flowforge/database';
 import { ExecutionError, initializeRunGraph, validateWorkflowGraph } from '@flowforge/engine';
+import { getActiveTraceContext } from '@flowforge/telemetry';
 import { AuditService } from '../audit/audit.service';
 import { ApiConfigService } from '../config/api-config.service';
 import { DatabaseService } from '../infrastructure/database/database.service';
 import { ValkeyService } from '../infrastructure/queue/valkey.service';
+import { MetricsService } from '../metrics/metrics.service';
 
 export const WEBHOOK_MAX_BODY_BYTES = 262_144; // 256 KiB
 const SUPPORTED_GITHUB_EVENTS = new Set(['issues', 'pull_request', 'ping']);
@@ -119,6 +121,7 @@ export class WebhooksService {
     @Inject(ApiConfigService) private readonly config: ApiConfigService,
     @Inject(AuditService) private readonly auditService: AuditService,
     @Inject(ValkeyService) private readonly valkey: ValkeyService,
+    @Inject(MetricsService) private readonly metricsService?: MetricsService,
   ) {}
 
   async handleGitHubWebhook(params: {
@@ -220,6 +223,7 @@ export class WebhooksService {
     }
 
     if (!verifyGitHubSignature(rawBody, signatureHeader, secretValue)) {
+      this.metricsService?.metrics.webhooksTotal.labels('github', 'rejected').inc();
       throw new UnauthorizedException('Invalid or missing X-Hub-Signature-256 signature.');
     }
 
@@ -248,11 +252,13 @@ export class WebhooksService {
     };
     if (meta.allowedRepos && meta.allowedRepos.length > 0 && eventName !== 'ping') {
       if (!repository) {
+        this.metricsService?.metrics.webhooksTotal.labels('github', 'rejected').inc();
         throw new ForbiddenException(
           'Webhook payload is missing repository information required by connection policy.',
         );
       }
       if (!meta.allowedRepos.some((r) => r.toLowerCase() === repository.toLowerCase())) {
+        this.metricsService?.metrics.webhooksTotal.labels('github', 'rejected').inc();
         throw new ForbiddenException(
           `Repository "${repository}" is not authorized on this connection.`,
         );
@@ -260,6 +266,7 @@ export class WebhooksService {
     }
     if (meta.installationId && eventName !== 'ping') {
       if (!installationId || meta.installationId !== installationId) {
+        this.metricsService?.metrics.webhooksTotal.labels('github', 'rejected').inc();
         throw new ForbiddenException(
           'GitHub installation ID is missing or does not match connection policy.',
         );
@@ -355,8 +362,11 @@ export class WebhooksService {
             triggerNodeId: graphInit.triggerNodeId,
             nodes: graphInit.nodes,
             edges: graphInit.edges,
+            traceId: getActiveTraceContext()?.traceId ?? null,
+            traceparent: getActiveTraceContext()?.traceparent ?? null,
             eventExtra: { deliveryId, eventName, eventAction, repository },
           });
+          this.metricsService?.metrics.workflowRunsStartedTotal.labels('WEBHOOK').inc();
 
           await tx.trigger.update({
             where: { id: trigger.id },
@@ -391,6 +401,7 @@ export class WebhooksService {
         return { deliveryId: delivery.id, runIds };
       });
 
+      this.metricsService?.metrics.webhooksTotal.labels('github', 'accepted').inc();
       return {
         httpStatus: HttpStatus.ACCEPTED,
         body: {
@@ -428,10 +439,12 @@ export class WebhooksService {
             resourceId: existing.id,
             metadata: { source: 'github', connectionId: connection.id, eventName },
           });
+          this.metricsService?.metrics.webhooksTotal.labels('github', 'rejected').inc();
           throw new ConflictException(
             'Duplicate X-GitHub-Delivery received with conflicting payload content.',
           );
         }
+        this.metricsService?.metrics.webhooksTotal.labels('github', 'duplicate').inc();
         return {
           httpStatus: HttpStatus.OK,
           body: {

@@ -198,4 +198,20 @@ export class ApiConfigService {
   get mcpServerEnabled(): boolean {
     return this.config.mcpServerEnabled;
   }
+
+  get otelEnabled(): boolean {
+    return this.config.otelEnabled;
+  }
+
+  get otelExporterEndpoint(): string {
+    return this.config.otelExporterEndpoint;
+  }
+
+  get otelSampleRatio(): number {
+    return this.config.otelSampleRatio;
+  }
+
+  get metricsScrapeToken(): string {
+    return this.config.metricsScrapeToken;
+  }
 }

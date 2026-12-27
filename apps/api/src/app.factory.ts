@@ -7,6 +7,7 @@ import type { Logger } from '@flowforge/telemetry';
 import { SanitizedHttpExceptionFilter } from './common/filters/http-exception.filter';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import type { ApiConfig } from './config/env';
+import { MetricsService } from './metrics/metrics.service';
 
 export function configureApiApp(app: INestApplication, config: ApiConfig, logger: Logger): void {
   // Reject oversized JSON bodies (> 256 KiB) before JSON.parse while preserving rawBody support.
@@ -45,14 +46,21 @@ export function configureApiApp(app: INestApplication, config: ApiConfig, logger
       'X-Request-Id',
       'X-CSRF-Token',
       'Idempotency-Key',
+      'traceparent',
     ],
-    exposedHeaders: ['X-Request-Id', 'Retry-After'],
+    exposedHeaders: ['X-Request-Id', 'X-Trace-Id', 'Retry-After'],
     credentials: true,
     maxAge: 600,
   });
 
+  let metricsService: MetricsService | undefined;
+  try {
+    metricsService = app.get(MetricsService, { strict: false });
+  } catch {
+    metricsService = undefined;
+  }
   app.useGlobalFilters(new SanitizedHttpExceptionFilter(logger));
-  app.useGlobalInterceptors(new RequestLoggingInterceptor(logger));
+  app.useGlobalInterceptors(new RequestLoggingInterceptor(logger, metricsService?.metrics));
   app.enableShutdownHooks();
 
   const swaggerConfig = new DocumentBuilder()

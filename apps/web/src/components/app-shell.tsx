@@ -130,6 +130,7 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
       enabled: can('audit:read'),
       note: can('audit:read') ? undefined : 'Owner',
     },
+    { href: '/observability', label: 'Observability', icon: Activity, enabled: true },
     {
       href: '/members',
       label: 'Members & RBAC',
@@ -138,8 +139,6 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
       note: can('members:read') ? undefined : 'Owner',
     },
   ];
-
-  const plannedItems = [{ label: 'Observability', icon: Activity, phase: 'Phase 9' }];
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between">
@@ -234,25 +233,6 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
                   <span className="truncate">{item.label}</span>
                 </span>
               </Link>
-            );
-          })}
-
-          <div className="pt-4 pb-1 px-3 text-[10px] font-medium uppercase tracking-wider text-[#64748b]">
-            Planned Roadmap
-          </div>
-          {plannedItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <div
-                key={item.label}
-                className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-xs text-[#64748b]"
-              >
-                <span className="flex items-center gap-2.5 truncate">
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                <span className="font-mono-tech text-[10px]">{item.phase}</span>
-              </div>
             );
           })}
         </nav>

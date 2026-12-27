@@ -15,6 +15,7 @@ import {
   type PrismaClient,
 } from '@flowforge/database';
 import { ExecutionError } from '@flowforge/engine';
+import { withSpan, type FlowForgeMetrics } from '@flowforge/telemetry';
 import { estimateRequestTokens, MAX_OUTPUT_TOKENS_HARD_CAP } from '../capabilities';
 import { FlowForgeMcpClient, McpPolicyError } from '../mcp/mcp-client';
 import {
@@ -134,15 +135,18 @@ export class DurableAgentRunner {
   private readonly providerRegistry: ProviderRegistry;
   private readonly quotaManager: AtomicQuotaManager;
   private readonly policyConfig: AgentRunnerPolicyConfig;
+  private readonly metrics?: FlowForgeMetrics;
 
   constructor(params: {
     prisma: PrismaClient;
     policyConfig: AgentRunnerPolicyConfig;
     providerRegistry?: ProviderRegistry;
     quotaManager?: AtomicQuotaManager;
+    metrics?: FlowForgeMetrics;
   }) {
     this.prisma = params.prisma;
     this.policyConfig = params.policyConfig;
+    this.metrics = params.metrics;
     this.providerRegistry = params.providerRegistry ?? createDefaultProviderRegistry();
     this.quotaManager =
       params.quotaManager ??
@@ -665,11 +669,36 @@ export class DurableAgentRunner {
 
           // Invoke real MCP server OUTSIDE any DB transaction
           let toolOutput: Record<string, unknown>;
+          const mcpStart = process.hrtime.bigint();
+          const activeMcp = mcpClient;
           try {
-            const res = await mcpClient.callAuthorizedTool(call.name, call.arguments, ctx.signal);
+            const res = await withSpan(
+              'mcp.tool.call',
+              {
+                attributes: {
+                  'flowforge.mcp.server': mcpServerId,
+                  'flowforge.mcp.tool': call.name.slice(0, 64),
+                },
+                tracerName: '@flowforge/agent',
+              },
+              () => activeMcp.callAuthorizedTool(call.name, call.arguments, ctx.signal),
+            );
             toolOutput = res.output;
+            this.metrics?.mcpCallsTotal.labels(call.name.slice(0, 64), 'succeeded').inc();
+            this.metrics?.mcpCallDurationSeconds
+              .labels(call.name.slice(0, 64))
+              .observe(Number(process.hrtime.bigint() - mcpStart) / 1e9);
+            this.metrics?.agentStepsTotal.labels('TOOL_CALL', 'COMPLETED').inc();
           } catch (err) {
             const code = err instanceof McpPolicyError ? err.code : 'TOOL_CALL_FAILED';
+            this.metrics?.mcpCallsTotal.labels(call.name.slice(0, 64), 'blocked_or_failed').inc();
+            this.metrics?.mcpCallDurationSeconds
+              .labels(call.name.slice(0, 64))
+              .observe(Number(process.hrtime.bigint() - mcpStart) / 1e9);
+            this.metrics?.agentStepsTotal.labels('TOOL_CALL', 'FAILED').inc();
+            if (err instanceof McpPolicyError) {
+              this.metrics?.aiToolPolicyViolationsTotal.inc();
+            }
             const msg = redactSensitiveAgentText(
               err instanceof Error ? err.message : 'MCP tool call failed',
             );
@@ -792,6 +821,7 @@ export class DurableAgentRunner {
           });
         } catch (err) {
           if (err instanceof QuotaExceededError) {
+            this.metrics?.aiQuotaRejectionsTotal.labels(err.scope ?? 'workspace').inc();
             await this.verifyFenceAndWrite(ctx, async (tx) => {
               await appendExecutionEvents(tx, ctx.workspaceId, ctx.runId, [
                 {
@@ -894,29 +924,61 @@ export class DurableAgentRunner {
 
         // 3. Call LLM provider strictly OUTSIDE any DB transaction
         const callStarted = Date.now();
+        const callHrStart = process.hrtime.bigint();
         let response: ModelResponse | undefined;
         let usedFallback = false;
         try {
-          response = await this.providerRegistry.invokeWithValidation(
+          response = await withSpan(
+            'ai.provider.call',
             {
-              provider: providerName,
-              model,
-              messages,
-              tools: discoveredTools.length > 0 ? discoveredTools : undefined,
-              structuredOutput: {
-                schemaId: outputSchemaId,
-                jsonSchema: { type: 'object' },
+              attributes: {
+                'flowforge.ai.provider': providerName,
+                'flowforge.ai.model': model,
+                'flowforge.ai.is_mock': isMock,
+                'flowforge.ai.step_index': stepIndex,
               },
-              maxOutputTokens,
-              timeoutMs: callTimeoutMs,
-              temperature: 0,
-              mockScenario,
-              stepIndex: modelStepCount,
+              tracerName: '@flowforge/agent',
             },
-            providerConfig,
-            AbortSignal.any([ctx.signal, AbortSignal.timeout(callTimeoutMs)]),
+            () =>
+              this.providerRegistry.invokeWithValidation(
+                {
+                  provider: providerName,
+                  model,
+                  messages,
+                  tools: discoveredTools.length > 0 ? discoveredTools : undefined,
+                  structuredOutput: {
+                    schemaId: outputSchemaId,
+                    jsonSchema: { type: 'object' },
+                  },
+                  maxOutputTokens,
+                  timeoutMs: callTimeoutMs,
+                  temperature: 0,
+                  mockScenario,
+                  stepIndex: modelStepCount,
+                },
+                providerConfig,
+                AbortSignal.any([ctx.signal, AbortSignal.timeout(callTimeoutMs)]),
+              ),
           );
+          const mockLabel = isMock ? 'true' : 'false';
+          this.metrics?.aiProviderRequestsTotal.labels(providerName, mockLabel, 'succeeded').inc();
+          this.metrics?.aiProviderDurationSeconds
+            .labels(providerName, mockLabel)
+            .observe(Number(process.hrtime.bigint() - callHrStart) / 1e9);
+          this.metrics?.aiTokensTotal
+            .labels(providerName, mockLabel, 'prompt')
+            .inc(response.usage.promptTokens);
+          this.metrics?.aiTokensTotal
+            .labels(providerName, mockLabel, 'completion')
+            .inc(response.usage.completionTokens);
+          this.metrics?.agentStepsTotal.labels('MODEL_CALL', 'COMPLETED').inc();
         } catch (err) {
+          const mockLabel = isMock ? 'true' : 'false';
+          this.metrics?.aiProviderRequestsTotal.labels(providerName, mockLabel, 'error').inc();
+          this.metrics?.aiProviderDurationSeconds
+            .labels(providerName, mockLabel)
+            .observe(Number(process.hrtime.bigint() - callHrStart) / 1e9);
+          this.metrics?.agentStepsTotal.labels('MODEL_CALL', 'FAILED').inc();
           const providerErr =
             err instanceof ProviderError
               ? err
@@ -931,6 +993,7 @@ export class DurableAgentRunner {
 
           // Conservative usage settlement: if sent/uncertain, retain reserved tokens
           if (providerErr.outcomeUncertain) {
+            this.metrics?.aiUnknownUsageSettlementsTotal.labels(providerName, mockLabel).inc();
             await this.quotaManager.settleUnknownUsage(
               reservation.id,
               `provider_error_uncertain:${providerErr.category}`,

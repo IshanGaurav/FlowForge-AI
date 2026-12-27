@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
-import { createLogger, sanitizeErrorMessage } from '@flowforge/telemetry';
+import { createLogger, initTelemetry, sanitizeErrorMessage } from '@flowforge/telemetry';
 import { configureApiApp } from './app.factory';
 import { AppModule } from './app.module';
 import { loadApiEnv } from './config/env';
@@ -26,6 +26,13 @@ function loadRootEnv(): void {
 async function bootstrap(): Promise<void> {
   loadRootEnv();
   const config = loadApiEnv(process.env);
+  const telemetry = initTelemetry({
+    serviceName: '@flowforge/api',
+    serviceVersion: '0.9.0',
+    enabled: config.otelEnabled,
+    otlpEndpoint: config.otelExporterEndpoint,
+    sampleRatio: config.otelSampleRatio,
+  });
   const logger = createLogger({
     service: '@flowforge/api',
     level: config.logLevel,
@@ -56,6 +63,7 @@ async function bootstrap(): Promise<void> {
     logger.info({ event: 'api_shutdown_initiated', signal }, 'Shutting down FlowForge AI API');
     try {
       await app.close();
+      await telemetry.shutdown();
       logger.info({ event: 'api_shutdown_complete' }, 'FlowForge AI API stopped cleanly');
       process.exit(0);
     } catch (error) {

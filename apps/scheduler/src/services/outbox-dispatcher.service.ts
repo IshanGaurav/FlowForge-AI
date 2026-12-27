@@ -6,7 +6,15 @@ import {
   type WorkflowNodeJobPayload,
 } from '@flowforge/contracts';
 import type { PrismaClient } from '@flowforge/database';
-import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
+import {
+  SpanKind,
+  extractContextFromTraceparent,
+  parseValidTraceparent,
+  sanitizeErrorMessage,
+  withSpan,
+  type FlowForgeMetrics,
+  type Logger,
+} from '@flowforge/telemetry';
 
 export interface ClaimedOutboxRecord {
   readonly id: string;
@@ -15,6 +23,8 @@ export interface ClaimedOutboxRecord {
   readonly nodeRunId: string;
   readonly dispatchGeneration: number;
   readonly attempts: number;
+  readonly availableAt: Date;
+  readonly traceparent: string | null;
 }
 
 export interface OutboxDispatchSummary {
@@ -34,6 +44,7 @@ export interface OutboxDispatcherOptions {
   readonly queueName?: string;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
+  readonly metrics?: FlowForgeMetrics;
   /**
    * Optional test-only hook invoked right after BullMQ enqueue and before
    * marking the outbox record dispatched, to verify crash-after-enqueue recovery.
@@ -63,6 +74,7 @@ export class OutboxDispatcher {
   readonly queueName: string;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly metrics?: FlowForgeMetrics;
   private readonly onAfterEnqueue?: OutboxDispatcherOptions['onAfterEnqueue'];
 
   constructor(options: OutboxDispatcherOptions) {
@@ -75,6 +87,7 @@ export class OutboxDispatcher {
     this.queueName = options.queueName ?? WORKFLOW_EXECUTION_QUEUE_NAME;
     this.baseBackoffMs = options.baseBackoffMs ?? 500;
     this.maxBackoffMs = options.maxBackoffMs ?? 15_000;
+    this.metrics = options.metrics;
     this.onAfterEnqueue = options.onAfterEnqueue;
   }
 
@@ -89,10 +102,12 @@ export class OutboxDispatcher {
           node_run_id: string;
           dispatch_generation: number;
           attempts: number;
+          available_at: Date;
+          traceparent: string | null;
         }>
       >`
         WITH candidates AS (
-          SELECT "id"
+          SELECT "id", "run_id"
           FROM "outbox"
           WHERE "status" = 'PENDING'::"OutboxStatus"
             AND "available_at" <= NOW()
@@ -108,6 +123,7 @@ export class OutboxDispatcher {
           "attempts" = o."attempts" + 1,
           "updated_at" = NOW()
         FROM candidates c
+        LEFT JOIN "workflow_runs" wr ON wr."id" = c."run_id"
         WHERE o."id" = c."id"
         RETURNING
           o."id",
@@ -115,7 +131,9 @@ export class OutboxDispatcher {
           o."run_id",
           o."node_run_id",
           o."dispatch_generation",
-          o."attempts"
+          o."attempts",
+          o."available_at",
+          wr."traceparent"
       `;
 
       return claimed.map((row) => ({
@@ -125,6 +143,8 @@ export class OutboxDispatcher {
         nodeRunId: row.node_run_id,
         dispatchGeneration: row.dispatch_generation,
         attempts: row.attempts,
+        availableAt: row.available_at,
+        traceparent: row.traceparent,
       }));
     });
   }
@@ -137,20 +157,37 @@ export class OutboxDispatcher {
 
     for (const record of claimed) {
       const jobId = buildWorkflowNodeJobId(record.nodeRunId, record.dispatchGeneration);
+      const validTp = parseValidTraceparent(record.traceparent);
       const payload: WorkflowNodeJobPayload = {
         workspaceId: record.workspaceId,
         runId: record.runId,
         nodeRunId: record.nodeRunId,
         dispatchGeneration: record.dispatchGeneration,
+        ...(validTp ? { traceparent: validTp.raw } : {}),
       };
 
       try {
-        await this.queue.add('execute-node', payload, {
-          jobId,
-          attempts: 1,
-          removeOnComplete: { count: 1000 },
-          removeOnFail: { count: 1000 },
-        });
+        await withSpan(
+          'outbox.dispatch',
+          {
+            kind: SpanKind.PRODUCER,
+            parentContext: validTp ? extractContextFromTraceparent(validTp.raw) : undefined,
+            attributes: {
+              'messaging.system': 'bullmq',
+              'messaging.destination.name': this.queueName,
+              'flowforge.dispatch_generation': record.dispatchGeneration,
+            },
+            tracerName: '@flowforge/scheduler',
+          },
+          async () => {
+            await this.queue.add('execute-node', payload, {
+              jobId,
+              attempts: 1,
+              removeOnComplete: { count: 1000 },
+              removeOnFail: { count: 1000 },
+            });
+          },
+        );
 
         if (this.onAfterEnqueue) {
           await this.onAfterEnqueue(record, jobId);
@@ -171,8 +208,12 @@ export class OutboxDispatcher {
 
         if (updatedRows === 1) {
           dispatched += 1;
+          this.metrics?.outboxDispatchedTotal.labels('dispatched').inc();
+          const delaySec = Math.max(0, (Date.now() - record.availableAt.getTime()) / 1000);
+          this.metrics?.outboxDispatchDelaySeconds.observe(delaySec);
         } else {
           claimLost += 1;
+          this.metrics?.outboxDispatchedTotal.labels('claim_lost').inc();
           this.logger.warn(
             {
               event: 'outbox_claim_lost_before_ack',

@@ -34,7 +34,12 @@ import {
   resolveAfterNodeSuccess,
   type RetryPolicyConfig,
 } from '@flowforge/engine';
-import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
+import {
+  sanitizeErrorMessage,
+  withSpan,
+  type FlowForgeMetrics,
+  type Logger,
+} from '@flowforge/telemetry';
 
 export interface RecoveryReconcilerOptions {
   readonly prisma: PrismaClient;
@@ -47,6 +52,7 @@ export interface RecoveryReconcilerOptions {
   readonly defaultMaxAttempts?: number;
   readonly retryPolicy?: RetryPolicyConfig;
   readonly randomFn?: () => number;
+  readonly metrics?: FlowForgeMetrics;
 }
 
 const HEALTHY_QUEUE_STATES = new Set([
@@ -92,6 +98,7 @@ export class RecoveryReconciler {
   private readonly defaultMaxAttempts: number;
   private readonly retryPolicy: RetryPolicyConfig;
   private readonly randomFn: () => number;
+  private readonly metrics?: FlowForgeMetrics;
 
   constructor(options: RecoveryReconcilerOptions) {
     this.prisma = options.prisma;
@@ -110,6 +117,7 @@ export class RecoveryReconciler {
     this.defaultMaxAttempts = options.defaultMaxAttempts ?? DEFAULT_RETRY_POLICY.maxAttempts;
     this.retryPolicy = options.retryPolicy ?? DEFAULT_RETRY_POLICY;
     this.randomFn = options.randomFn ?? Math.random;
+    this.metrics = options.metrics;
   }
 
   /**
@@ -1034,6 +1042,19 @@ export class RecoveryReconciler {
 
       if (didRecover) {
         recovered += 1;
+        this.metrics?.leaseRecoveriesTotal
+          .labels(externalReconciliation ? 'effect_reconciled' : 'recovered')
+          .inc();
+        void withSpan(
+          'scheduler.lease_recovery',
+          {
+            tracerName: '@flowforge/scheduler',
+            attributes: {
+              'flowforge.outcome': externalReconciliation ? 'effect_reconciled' : 'recovered',
+            },
+          },
+          async () => undefined,
+        );
         this.logger.info(
           {
             event: 'worker_lease_recovered',
@@ -1372,6 +1393,15 @@ export class RecoveryReconciler {
 
       if (didExpire) {
         expiredCount += 1;
+        this.metrics?.approvalsDecidedTotal.labels('EXPIRE', 'expired').inc();
+        void withSpan(
+          'scheduler.approval_expire',
+          {
+            tracerName: '@flowforge/scheduler',
+            attributes: { 'flowforge.approval.outcome': 'expired' },
+          },
+          async () => undefined,
+        );
         this.logger.info(
           { event: 'approval_expired', approvalId: candidate.id, runId: candidate.run_id },
           'Expired overdue human approval and halted dependent action',

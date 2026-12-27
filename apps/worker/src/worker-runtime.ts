@@ -13,7 +13,7 @@ import {
   createDefaultConnectorRegistry,
 } from '@flowforge/connectors';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
-import { sanitizeErrorMessage, type Logger } from '@flowforge/telemetry';
+import { sanitizeErrorMessage, type FlowForgeMetrics, type Logger } from '@flowforge/telemetry';
 import type { WorkerConfig } from './config/env';
 import { createValkeyConnection } from './redis';
 import { processSmokeJob } from './smoke-processor';
@@ -31,6 +31,7 @@ export class WorkerRuntime {
   constructor(
     private readonly config: WorkerConfig,
     private readonly logger: Logger,
+    private readonly metrics?: FlowForgeMetrics,
   ) {
     this.workerId = config.workerId ?? `worker-${randomUUID().slice(0, 8)}`;
     this.prisma = createPrismaClient(config.databaseUrl);
@@ -125,6 +126,7 @@ export class WorkerRuntime {
       maxConcurrencyPerWorkspace: this.config.maxConcurrencyPerWorkspace,
       defaultNodeTimeoutMs: this.config.defaultNodeTimeoutMs,
       maxAttempts: this.config.maxAttempts,
+      metrics: this.metrics,
     });
 
     this.workflowWorker = new Worker<WorkflowNodeJobPayload, ProcessJobOutcome>(

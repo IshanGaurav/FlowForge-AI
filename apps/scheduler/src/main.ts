@@ -10,7 +10,13 @@ import {
 } from '@flowforge/contracts';
 import { CredentialCipher, createDefaultConnectorRegistry } from '@flowforge/connectors';
 import { checkDatabaseHealth, createPrismaClient } from '@flowforge/database';
-import { createLogger, sanitizeErrorMessage } from '@flowforge/telemetry';
+import {
+  FlowForgeMetrics,
+  createLogger,
+  initTelemetry,
+  sanitizeErrorMessage,
+  startLoopbackMetricsServer,
+} from '@flowforge/telemetry';
 import { loadSchedulerEnv } from './config/env';
 import { SchedulerRuntime } from './scheduler-runtime';
 import { OutboxDispatcher } from './services/outbox-dispatcher.service';
@@ -35,14 +41,15 @@ function loadRootEnv(): void {
 export function createLiveSchedulerRuntime(
   config: ReturnType<typeof loadSchedulerEnv>,
   logger: ReturnType<typeof createLogger>,
+  metrics?: FlowForgeMetrics,
 ): SchedulerRuntime {
   const prisma = createPrismaClient(config.databaseUrl);
   const valkey = new Redis(config.valkeyUrl, {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
-    connectTimeout: 2000,
-    commandTimeout: 2000,
+    connectTimeout: config.healthCheckTimeoutMs,
+    commandTimeout: config.healthCheckTimeoutMs,
     retryStrategy: () => null,
   });
   valkey.on('error', () => {
@@ -50,6 +57,7 @@ export function createLiveSchedulerRuntime(
   });
 
   const queueConnection = new Redis(config.valkeyUrl, {
+    lazyConnect: true,
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
   });
@@ -68,6 +76,7 @@ export function createLiveSchedulerRuntime(
     batchSize: config.outboxBatchSize,
     claimTtlMs: config.claimTtlMs,
     queueName: WORKFLOW_EXECUTION_QUEUE_NAME,
+    metrics,
   });
 
   let credentialCipher: CredentialCipher | null = null;
@@ -93,15 +102,50 @@ export function createLiveSchedulerRuntime(
     },
     reconcileGraceMs: config.reconcileGraceMs,
     defaultMaxAttempts: config.workerMaxAttempts,
+    metrics,
   });
 
-  const scheduleTriggers = new ScheduleTriggerService({ prisma, logger });
+  const scheduleTriggers = new ScheduleTriggerService({ prisma, logger, metrics });
 
   const checkValkey = async (): Promise<DependencyHealth> => {
     const startedAt = Date.now();
     try {
-      if (valkey.status === 'wait' || valkey.status === 'end') {
-        await valkey.connect();
+      if (valkey.status !== 'ready') {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('Valkey connection timed out'));
+          }, config.healthCheckTimeoutMs);
+          timer.unref?.();
+          const cleanup = () => {
+            clearTimeout(timer);
+            valkey.off('ready', onReady);
+            valkey.off('error', onError);
+          };
+          const onReady = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          };
+          const onError = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err instanceof Error ? err : new Error('Valkey connection failed'));
+          };
+          valkey.once('ready', onReady);
+          valkey.once('error', onError);
+          if (valkey.status === 'wait' || valkey.status === 'end' || valkey.status === 'close') {
+            void valkey.connect().catch((err: unknown) => {
+              if (valkey.status === 'connecting' || valkey.status === 'connect') return;
+              onError(err);
+            });
+          }
+        });
       }
       const pong = await valkey.ping();
       if (pong !== 'PONG') {
@@ -124,7 +168,7 @@ export function createLiveSchedulerRuntime(
     reconcileIntervalMs: config.reconcileIntervalMs,
     schedulePollIntervalMs: config.triggerPollIntervalMs,
     logger,
-    checkDatabase: () => checkDatabaseHealth(prisma, 2000),
+    checkDatabase: () => checkDatabaseHealth(prisma, config.healthCheckTimeoutMs),
     checkValkey,
     dispatchOutboxTick: async () => {
       await dispatcher.dispatchBatch(config.outboxBatchSize);
@@ -154,19 +198,41 @@ export function createLiveSchedulerRuntime(
 async function bootstrap(): Promise<void> {
   loadRootEnv();
   const config = loadSchedulerEnv(process.env);
+  const telemetry = initTelemetry({
+    serviceName: '@flowforge/scheduler',
+    serviceVersion: '0.9.0',
+    enabled: config.otelEnabled,
+    otlpEndpoint: config.otelExporterEndpoint,
+    sampleRatio: config.otelSampleRatio,
+  });
+  const metrics = new FlowForgeMetrics({ service: '@flowforge/scheduler', collectDefaults: true });
   const logger = createLogger({
     service: '@flowforge/scheduler',
     level: config.logLevel,
     pretty: config.nodeEnv === 'development',
   });
 
-  const runtime = createLiveSchedulerRuntime(config, logger);
+  const metricsServer =
+    config.metricsPort > 0
+      ? await startLoopbackMetricsServer({
+          port: config.metricsPort,
+          host: config.metricsBindHost,
+          token: config.metricsScrapeToken,
+          nodeEnv: config.nodeEnv,
+          metrics,
+          logger,
+        })
+      : null;
+
+  const runtime = createLiveSchedulerRuntime(config, logger, metrics);
   await runtime.start();
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     logger.info({ event: 'scheduler_shutdown_initiated', signal }, 'Shutting down scheduler');
     try {
       await runtime.stop();
+      if (metricsServer) await metricsServer.close();
+      await telemetry.shutdown();
       process.exit(0);
     } catch (error) {
       logger.error(

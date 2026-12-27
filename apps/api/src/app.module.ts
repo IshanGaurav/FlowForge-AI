@@ -10,6 +10,8 @@ import { CredentialsModule } from './credentials/credentials.module';
 import { HealthModule } from './health/health.module';
 import { DatabaseModule } from './infrastructure/database/database.module';
 import { QueueModule } from './infrastructure/queue/queue.module';
+import { MetricsModule } from './metrics/metrics.module';
+import { ObservabilityModule } from './observability/observability.module';
 import { RunsModule } from './runs/runs.module';
 import { TriggersModule } from './triggers/triggers.module';
 import { WorkflowsModule } from './workflows/workflows.module';
@@ -24,10 +26,12 @@ export class AppModule implements NestModule {
         ConfigModule.forRoot(config),
         DatabaseModule,
         QueueModule,
+        MetricsModule,
         AuditModule,
         AiModule,
         AuthModule,
         HealthModule,
+        ObservabilityModule,
         WorkspacesModule,
         CredentialsModule,
         WorkflowsModule,

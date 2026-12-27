@@ -140,3 +140,21 @@ pnpm --filter @flowforge/scheduler dev
 6. Open `/approvals` as an `OWNER` or `APPROVER` to inspect the exact frozen proposal JSON and SHA-256 digest, then **Approve** or **Reject**.
 7. Inspect `/executions/:id` for durable state, linked `effects` ledger (`CONFIRMED`), and `/audit?runId=...` for the append-only governance trail.
 8. Run `pnpm security:secrets` before committing to ensure zero real or provider-shaped literals enter tracked files or the staged Git index.
+
+## Phase 9 Optional Local Monitoring & Evaluation (INR 0)
+
+Monitoring is **optional** and disabled by default. Core workflows execute identically with monitoring stopped.
+
+```powershell
+# Start optional Jaeger + Prometheus + Grafana (loopback-only)
+$env:GRAFANA_ADMIN_PASSWORD = "<strong-local-password>"
+docker compose --profile monitoring up -d
+
+# Run critical engine coverage gate (>= 80% statements/lines/functions)
+pnpm test:coverage:engine
+
+# Run both v1.0.0 (30 baseline) and v2.0.0 (126 expanded) offline mock evals
+pnpm eval:agent
+```
+
+Local UIs: Jaeger (`http://127.0.0.1:16686`), Prometheus (`http://127.0.0.1:9090`), Grafana (`http://127.0.0.1:3001`), and workspace-scoped Next.js `/observability` (`http://localhost:3000/observability`). See [observability.md](observability.md) and [ai-evaluation.md](ai-evaluation.md).

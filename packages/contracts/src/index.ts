@@ -16,3 +16,4 @@ export * from './runs';
 export * from './dashboard';
 export * from './agent';
 export * from './approvals';
+export * from './observability';

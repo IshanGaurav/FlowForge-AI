@@ -247,6 +247,8 @@ model WorkflowRun {
   cancelRequestedAt  DateTime?         @map("cancel_requested_at") @db.Timestamptz(6)
   startedAt          DateTime?         @map("started_at") @db.Timestamptz(6)
   completedAt        DateTime?         @map("completed_at") @db.Timestamptz(6)
+  traceId            String?           @map("trace_id") @db.VarChar(32)
+  traceparent        String?           @map("traceparent") @db.VarChar(128)
   createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -270,6 +272,7 @@ model WorkflowRun {
   @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "idx_workflow_runs_ws_created_id")
   @@index([workspaceId, workflowId, createdAt(sort: Desc)], map: "idx_workflow_runs_ws_wf_created")
   @@index([workspaceId, status], map: "idx_workflow_runs_ws_status")
+  @@index([workspaceId, status, createdAt(sort: Desc)], map: "idx_workflow_runs_ws_status_created")
   @@index([workspaceId, triggerId], map: "idx_workflow_runs_ws_trigger")
   @@map("workflow_runs")
 }
@@ -356,6 +359,7 @@ model NodeAttempt {
   @@unique([nodeRunId, attemptNo], map: "uq_node_attempts_node_attempt_no")
   @@unique([nodeRunId, fenceToken], map: "uq_node_attempts_node_fence_token")
   @@index([runId, startedAt], map: "idx_node_attempts_run_started")
+  @@index([workspaceId, startedAt(sort: Desc)], map: "idx_node_attempts_ws_started")
   @@map("node_attempts")
 }
 

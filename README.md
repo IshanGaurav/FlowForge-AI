@@ -2,9 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 8 — Human-in-the-Loop Approvals, Governance, Exact-Action Authorization, Durable Pause/Resume, Audit Trails & Safe Replay.**
-> Implemented (in addition to Phases 2–7.1): PostgreSQL-backed `approvals` table (migration #8) with composite tenant/run/version/credential foreign keys, partial unique index preventing duplicate `PENDING` approvals per target action, CHECK constraints, and `credentials.secret_version` tracking; shared `NormalizedActionProposalSchema` and canonical SHA-256 `proposalDigest` freezing resolved payloads (`github:addComment`, `github:addLabels`, `slack:notify`, mutating `http:*`) before reviewer presentation and blocking secrets rather than silently redacting; executable `humanApproval` nodes releasing worker leases immediately (zero held lease while paused), supporting independent parallel branch progression, `fail_run`/`skip_target` rejection policies, and scheduler DB-time expiry (`reapExpiredApprovals`); `GET/POST /api/v1/workspaces/:wid/approvals` (`OWNER`/`APPROVER` only for decisions, `FOR SHARE` lock against concurrent role revocation, constant-time digest check) and `OWNER`-only append-only `GET /api/v1/workspaces/:wid/audit-events`; 13-point exact-action authorization inside the worker Phase 1 effect transaction plus defense-in-depth connector boundary checks; `/approvals` Approval Inbox, `/audit` Audit Trail viewer, Workflow Studio `humanApproval` binding inspector, Execution Detail governance panel, and `governed-ai-github-issue-triage` template (signed webhook -> mock AI + real MCP stdio -> exact-action approval -> fixture GitHub action).
-> Real **live external writes** (`CONNECTOR_LIVE_WRITES_ENABLED=false`), hosted AI providers (`AI_HOSTED_PROVIDERS_ENABLED=false`), and local Ollama (`OLLAMA_ENABLED=false`) remain strictly disabled by default under the **INR 0** policy.
+> **Current Phase:** **Phase 9 — Security, Observability, Monitoring & AI Evaluation.**
+> Implemented (in addition to Phases 2–8.1): OpenTelemetry v3 distributed tracing (`@flowforge/telemetry`) with validated W3C `traceparent` persistence & `API -> Outbox -> Worker` propagation (Migration #9, parent-child on attempt 1, Span Links on retries, `FaultIsolatingExporter`); recursive secret redaction across logs, errors, and span attributes; bounded-cardinality Prometheus metrics & protected `GET /api/v1/metrics` + optional loopback-only Docker Compose `monitoring` profile (`jaegertracing/jaeger:2.9.0`, `prom/prometheus:v3.5.0`, `grafana/grafana:12.1.1`) with auto-provisioned dashboards & alerts; workspace-scoped `/api/v1/workspaces/:wid/observability/{summary,evaluation}` & activated `/observability` UI with explicit success-rate denominator and mock-vs-live AI separation; preserved `dataset-v1.json` (30 cases) + expanded `dataset-v2.json` (126 cases: `triage=107, adv=13, report=6`) with unit-tested `computeClassificationStatistics`, safety-only CI gates, and explicit `LIVE MODEL QUALITY: NOT VERIFIED` disclosure; critical engine coverage gate (`pnpm test:coverage:engine`, >= 80% statements/lines/functions); and STRIDE [Threat Model](docs/threat-model.md).
+> Real **live external writes** (`CONNECTOR_LIVE_WRITES_ENABLED=false`), hosted AI providers (`AI_HOSTED_PROVIDERS_ENABLED=false`), local Ollama (`OLLAMA_ENABLED=false`), and OpenTelemetry export (`OTEL_ENABLED=false`) remain disabled by default under the **INR 0** policy.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
@@ -84,33 +84,39 @@ Visit:
 
 ## Root Commands
 
-| Command                             | Purpose                                                                  |
-| ----------------------------------- | ------------------------------------------------------------------------ |
-| `pnpm dev`                          | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
-| `pnpm build`                        | Build all packages then all applications                                 |
-| `pnpm build:packages`               | Build workspace packages only                                            |
-| `pnpm build:apps`                   | Build workspace applications only                                        |
-| `pnpm lint`                         | Run ESLint across the monorepo (includes web/server import boundaries)   |
-| `pnpm typecheck`                    | Run `tsc --noEmit` across all workspaces                                 |
-| `pnpm format`                       | Format repository files with Prettier                                    |
-| `pnpm format:check`                 | Verify Prettier formatting                                               |
-| `pnpm test`                         | Run unit tests (no Docker required)                                      |
-| `pnpm test:integration`             | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
-| `pnpm test:e2e`                     | Run Playwright E2E suite (Visual Studio & Live SSE) against live stack   |
-| `pnpm test:crash-experiment`        | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
-| `pnpm test:effect-crash-experiment` | Run external-effect crash & read-only reconciliation experiments (A/B)   |
-| `pnpm check`                        | Run `format:check`, `lint`, `typecheck`, and `test`                      |
-| `pnpm infra:up`                     | Start local PostgreSQL and Valkey via Docker Compose                     |
-| `pnpm infra:down`                   | Stop local Docker Compose services                                       |
-| `pnpm infra:status`                 | Show container status                                                    |
-| `pnpm infra:logs`                   | Inspect recent container logs                                            |
-| `pnpm infra:health`                 | Show container table with health state                                   |
-| `pnpm db:generate`                  | Generate Prisma Client                                                   |
-| `pnpm db:migrate`                   | Create/apply Prisma migrations in development                            |
-| `pnpm db:migrate:deploy`            | Apply committed migrations (CI / fresh environments)                     |
-| `pnpm db:migrate:status`            | Verify Prisma migration status against the configured database           |
-| `pnpm db:seed`                      | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
-| `pnpm queue:smoke`                  | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
+| Command                               | Purpose                                                                  |
+| ------------------------------------- | ------------------------------------------------------------------------ |
+| `pnpm dev`                            | Start `api`, `web`, `worker`, and `scheduler` in watch mode              |
+| `pnpm build`                          | Build all packages then all applications                                 |
+| `pnpm build:packages`                 | Build workspace packages only                                            |
+| `pnpm build:apps`                     | Build workspace applications only                                        |
+| `pnpm lint`                           | Run ESLint across the monorepo (includes web/server import boundaries)   |
+| `pnpm typecheck`                      | Run `tsc --noEmit` across all workspaces                                 |
+| `pnpm format`                         | Format repository files with Prettier                                    |
+| `pnpm format:check`                   | Verify Prettier formatting                                               |
+| `pnpm test`                           | Run unit tests (no Docker required)                                      |
+| `pnpm test:integration`               | Run live PostgreSQL, Valkey, API, Worker, and Scheduler tests            |
+| `pnpm test:e2e`                       | Run Playwright E2E suite (Visual Studio & Live SSE) against live stack   |
+| `pnpm test:crash-experiment`          | Run reproducible real child-worker SIGKILL & lease recovery experiment   |
+| `pnpm test:effect-crash-experiment`   | Run external-effect crash & read-only reconciliation experiments (A/B)   |
+| `pnpm test:approval-crash-experiment` | Run human approval pause/resume crash recovery experiment                |
+| `pnpm test:coverage:engine`           | Run critical engine coverage gate (`>= 80%` stmts/lines/functions)       |
+| `pnpm eval:agent`                     | Run offline deterministic agent eval (`v1.0.0` + `v2.0.0` safety gates)  |
+| `pnpm eval:agent:v1`                  | Run preserved Phase 7 baseline eval (`v1.0.0`, 30 cases)                 |
+| `pnpm eval:agent:v2`                  | Run expanded Phase 9 eval (`v2.0.0`, 126 cases)                          |
+| `pnpm security:secrets`               | Run Gitleaks secret scan (including staged Git index)                    |
+| `pnpm check`                          | Run `format:check`, `lint`, `typecheck`, and `test`                      |
+| `pnpm infra:up`                       | Start local PostgreSQL and Valkey via Docker Compose                     |
+| `pnpm infra:down`                     | Stop local Docker Compose services                                       |
+| `pnpm infra:status`                   | Show container status                                                    |
+| `pnpm infra:logs`                     | Inspect recent container logs                                            |
+| `pnpm infra:health`                   | Show container table with health state                                   |
+| `pnpm db:generate`                    | Generate Prisma Client                                                   |
+| `pnpm db:migrate`                     | Create/apply Prisma migrations in development                            |
+| `pnpm db:migrate:deploy`              | Apply committed migrations (CI / fresh environments)                     |
+| `pnpm db:migrate:status`              | Verify Prisma migration status against the configured database           |
+| `pnpm db:seed`                        | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
+| `pnpm queue:smoke`                    | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
 
 ## Documentation
 
@@ -124,11 +130,16 @@ Visit:
 - [Phase 5 Verification Report](docs/phase-5-verification.md)
 - [ADR-008: Visual Editor, Layout Separation & SSE](docs/decisions/ADR-008-visual-workflow-editor-layout-and-sse.md)
 - [Phase 4 Verification Report](docs/phase-4-verification.md)
+- [Threat Model (Phase 9)](docs/threat-model.md)
+- [Observability & Monitoring Guide](docs/observability.md)
+- [Offline AI Evaluation Guide](docs/ai-evaluation.md)
+- [Phase 9 Verification Report](docs/phase-9-verification.md)
 - [Architectural Decision Records](docs/decisions/)
 
-## Known Limitations (Phase 4)
+## Known Limitations (Phase 9)
 
 - External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
-- Only deterministic core nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`) are executable in Phase 4. External connector, webhook/schedule trigger, AI agent, and human approval nodes are explicitly rejected at run creation with HTTP `422`.
-- Fencing tokens protect durable PostgreSQL state transitions against stale workers; universal **exactly-once external side effects** are **not** claimed. External write connectors require an effect ledger in future phases.
-- React Flow visual canvas, SSE live streaming (polling is used in Phase 4 UI), AI agent runtime, MCP integration, and human approvals are **not** implemented yet.
+- **LIVE MODEL QUALITY: NOT VERIFIED.** Automated agent evaluation uses deterministic mock responses (`flowforge-mock-triage-v1`); real Gemini, Groq, and Ollama quality requires explicitly enabled free-tier credentials.
+- Live external connector writes (`CONNECTOR_LIVE_WRITES_ENABLED=false`) remain disabled by default; governed write paths are verified via fixture transports and controlled spies.
+- `prom-client@15.1.3` emits a package deprecation warning (zero known security vulnerabilities under `pnpm audit`); migration to a maintained metrics exporter is tracked as follow-up work.
+- Fencing tokens protect durable PostgreSQL state transitions against stale workers; universal **exactly-once external side effects** are **not** claimed.

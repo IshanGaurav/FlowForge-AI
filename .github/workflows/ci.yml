@@ -53,6 +53,9 @@ jobs:
       - name: Run unit tests
         run: pnpm run test
 
+      - name: Run critical engine coverage gate (>= 80% statements/lines/functions)
+        run: pnpm run test:coverage:engine
+
   secret-scan:
     name: Secret Scanning (Gitleaks v8.30.1)
     runs-on: ubuntu-latest
@@ -200,11 +203,11 @@ jobs:
       - name: Run human approval pause/resume crash recovery experiment
         run: pnpm run test:approval-crash-experiment
 
-      - name: Run offline deterministic agent evaluation
+      - name: Run offline deterministic agent evaluation (v1.0.0 + v2.0.0 safety gates)
         run: pnpm run eval:agent
 
   e2e:
-    name: Playwright E2E (Visual Studio & Live SSE)
+    name: Playwright E2E (Phases 5–9 Studio, Integrations, AI, Approvals & Observability)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: integration-and-build

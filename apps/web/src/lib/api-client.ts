@@ -26,6 +26,8 @@ import {
   type ListWorkflowRunsResponse,
   type LivenessResponse,
   type LoginRequest,
+  type ObservabilityEvaluationResponse,
+  type ObservabilityWindow,
   type PaginationMeta,
   type PublishWorkflowResponse,
   type ReadinessResponse,
@@ -40,6 +42,7 @@ import {
   type UpdateWorkflowRequest,
   type UpdateWorkspaceRequest,
   type WebhookDeliverySummary,
+  type WorkspaceObservabilitySummary,
   type WorkflowDetail,
   type WorkflowListStatusFilter,
   type WorkflowRunDetail,
@@ -690,4 +693,16 @@ export const apiAudit = {
       `/api/v1/workspaces/${workspaceId}/audit-events${suffix}`,
     );
   },
+};
+
+// --- Workspace Observability & AI Evaluation (Phase 9) ---
+export const apiObservability = {
+  getSummary: (workspaceId: string, window: ObservabilityWindow = '24h') =>
+    requestSameOrigin<WorkspaceObservabilitySummary>(
+      `/api/v1/workspaces/${workspaceId}/observability/summary?window=${encodeURIComponent(window)}`,
+    ),
+  getEvaluation: (workspaceId: string, dataset: 'v2.0.0' | 'v1.0.0' = 'v2.0.0') =>
+    requestSameOrigin<ObservabilityEvaluationResponse>(
+      `/api/v1/workspaces/${workspaceId}/observability/evaluation?dataset=${encodeURIComponent(dataset)}`,
+    ),
 };

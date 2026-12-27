@@ -124,6 +124,17 @@ export const ApiEnvSchema = z
     AI_DEFAULT_CALL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
     AI_DEFAULT_TOTAL_TIMEOUT_MS: z.coerce.number().int().min(2000).max(300000).default(90000),
     MCP_SERVER_ENABLED: BooleanStringSchema.default(true),
+    OTEL_ENABLED: BooleanStringSchema.default(false),
+    OTEL_EXPORTER_OTLP_ENDPOINT: z
+      .string()
+      .trim()
+      .default('http://127.0.0.1:4318/v1/traces')
+      .refine(
+        (v) => isValidUrlWithProtocols(v, ['http:', 'https:']),
+        'OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http:// or https:// URL',
+      ),
+    OTEL_TRACES_SAMPLER_RATIO: z.coerce.number().min(0).max(1).default(1),
+    METRICS_SCRAPE_TOKEN: z.string().trim().default(''),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
@@ -190,6 +201,10 @@ export interface ApiConfig {
   readonly aiDefaultCallTimeoutMs: number;
   readonly aiDefaultTotalTimeoutMs: number;
   readonly mcpServerEnabled: boolean;
+  readonly otelEnabled: boolean;
+  readonly otelExporterEndpoint: string;
+  readonly otelSampleRatio: number;
+  readonly metricsScrapeToken: string;
 }
 
 function parseCsvList(raw: string): string[] {
@@ -255,5 +270,9 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     aiDefaultCallTimeoutMs: parsed.AI_DEFAULT_CALL_TIMEOUT_MS,
     aiDefaultTotalTimeoutMs: parsed.AI_DEFAULT_TOTAL_TIMEOUT_MS,
     mcpServerEnabled: parsed.MCP_SERVER_ENABLED,
+    otelEnabled: parsed.OTEL_ENABLED,
+    otelExporterEndpoint: parsed.OTEL_EXPORTER_OTLP_ENDPOINT,
+    otelSampleRatio: parsed.OTEL_TRACES_SAMPLER_RATIO,
+    metricsScrapeToken: parsed.METRICS_SCRAPE_TOKEN,
   };
 }

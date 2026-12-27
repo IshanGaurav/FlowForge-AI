@@ -45,11 +45,107 @@ services:
       retries: 10
       start_period: 5s
 
+  # Optional Phase 9 local observability stack (strictly INR 0, loopback-only).
+  # Start with: docker compose --profile monitoring up -d
+  # Default core workflow (postgres + valkey) remains unaffected when disabled.
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    container_name: flowforge-jaeger
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - '127.0.0.1:16686:16686'
+      - '127.0.0.1:4318:4318'
+    networks:
+      - flowforge_net
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:16686/ || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: flowforge-prometheus
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    ports:
+      - '127.0.0.1:9090:9090'
+    volumes:
+      - ./infra/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ${PROMETHEUS_METRICS_TOKEN_FILE:-./infra/monitoring/prometheus/.metrics_scrape_token}:/run/secrets/metrics_scrape_token:ro
+      - flowforge_prometheus_data:/prometheus
+    networks:
+      - flowforge_net
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:9090/-/ready || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    container_name: flowforge-grafana
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "ERROR: GRAFANA_ADMIN_PASSWORD must be set in environment or .env before starting the monitoring profile." >&2
+          exit 1
+        fi
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-flowforge_ops}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+    ports:
+      - '127.0.0.1:3001:3000'
+    volumes:
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - flowforge_grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - flowforge_net
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:3000/api/health || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
 volumes:
   flowforge_postgres_data:
     name: flowforge_postgres_data
   flowforge_valkey_data:
     name: flowforge_valkey_data
+  flowforge_prometheus_data:
+    name: flowforge_prometheus_data
+  flowforge_grafana_data:
+    name: flowforge_grafana_data
 
 networks:
   flowforge_net:

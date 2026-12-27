@@ -1,0 +1,100 @@
+{
+  "uid": "flowforge-ai-approvals-effects",
+  "title": "FlowForge AI — AI, MCP, Approvals & Effects",
+  "tags": ["flowforge", "phase9", "ai", "mcp", "approvals", "effects"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Pending Approvals (DB)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "max(flowforge_db_approvals{status=\"PENDING\"})", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Unresolved Effects (DB)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "max(flowforge_db_effects_unresolved)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "AI Tool Policy Violations",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "sum(flowforge_ai_tool_policy_violations_total)", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Unknown AI Usage Settlements",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [{ "expr": "sum(flowforge_ai_unknown_usage_settlements_total)", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "AI Tokens by Provider & Mock Flag",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (provider, is_mock, direction) (flowforge_ai_tokens_total)",
+          "legendFormat": "{{provider}} (mock={{is_mock}}) {{direction}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "MCP Tool Calls by Tool & Outcome",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (tool, outcome) (flowforge_mcp_calls_total)",
+          "legendFormat": "{{tool}} ({{outcome}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Effects by Status (DB)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "max by (status) (flowforge_db_effects)",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Webhooks by Source & Outcome",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "flowforge-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (source, outcome) (flowforge_webhooks_total)",
+          "legendFormat": "{{source}} ({{outcome}})",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

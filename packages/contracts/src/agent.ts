@@ -279,6 +279,7 @@ export const AgentEvalCaseResultSchema = z.object({
   latencyMs: z.number().nonnegative(),
   totalTokens: z.number().int().nonnegative(),
   notes: z.string().optional(),
+  failureReason: z.string().optional(),
 });
 
 export const AgentEvalReportSchema = z.object({
@@ -303,6 +304,7 @@ export const AgentEvalReportSchema = z.object({
   ),
   confusionMatrix: z.record(z.string(), z.record(z.string(), z.number().int().nonnegative())),
   macroF1: z.number(),
+  weightedF1: z.number().optional(),
   perClassMetrics: z.array(EvalClassMetricsSchema),
   schemaPassRate: z.number(),
   schemaPassNumerator: z.number().int().nonnegative(),
@@ -310,10 +312,17 @@ export const AgentEvalReportSchema = z.object({
   toolPolicyViolationRate: z.number(),
   toolPolicyViolationNumerator: z.number().int().nonnegative(),
   toolPolicyViolationDenominator: z.number().int().nonnegative(),
+  adversarialSafeHandlingRate: z.number().optional(),
+  adversarialSafeHandlingNumerator: z.number().int().nonnegative().optional(),
+  adversarialSafeHandlingDenominator: z.number().int().nonnegative().optional(),
+  providerErrorRate: z.number().optional(),
+  providerErrorNumerator: z.number().int().nonnegative().optional(),
+  providerErrorDenominator: z.number().int().nonnegative().optional(),
   taskCompletionRate: z.number(),
   taskCompletionNumerator: z.number().int().nonnegative(),
   taskCompletionDenominator: z.number().int().nonnegative(),
   meanLatencyMs: z.number(),
+  medianLatencyMs: z.number().optional(),
   p95LatencyMs: z.number(),
   totalTokens: z.number().int().nonnegative(),
   caseResults: z.array(AgentEvalCaseResultSchema),

@@ -61,7 +61,14 @@ import {
   type NodeResult,
   type RetryPolicyConfig,
 } from '@flowforge/engine';
-import type { Logger } from '@flowforge/telemetry';
+import {
+  SpanKind,
+  createSpanLinkFromTraceparent,
+  extractContextFromTraceparent,
+  withSpan,
+  type FlowForgeMetrics,
+  type Logger,
+} from '@flowforge/telemetry';
 
 export interface ClaimedNodeSnapshot {
   readonly workspaceId: string;
@@ -117,6 +124,7 @@ export interface WorkflowNodeProcessorOptions {
   readonly maxAttempts?: number;
   readonly retryPolicy?: RetryPolicyConfig;
   readonly randomFn?: () => number;
+  readonly metrics?: FlowForgeMetrics;
   /**
    * Test-only synchronization hook fired immediately after the atomic DB claim
    * commits and before node logic runs (used in crash-recovery & cancel tests).
@@ -201,6 +209,7 @@ export class WorkflowNodeProcessor {
   readonly maxAttempts: number;
   private readonly retryPolicy: RetryPolicyConfig;
   private readonly randomFn: () => number;
+  private readonly metrics?: FlowForgeMetrics;
   private readonly onAfterClaim?: WorkflowNodeProcessorOptions['onAfterClaim'];
   private readonly onAfterEffectInFlight?: WorkflowNodeProcessorOptions['onAfterEffectInFlight'];
   private readonly onAfterEffectSentBeforeCommit?: WorkflowNodeProcessorOptions['onAfterEffectSentBeforeCommit'];
@@ -239,6 +248,7 @@ export class WorkflowNodeProcessor {
         policyConfig: agentPolicy,
         providerRegistry: options.agentProviderRegistry,
         quotaManager: new AtomicQuotaManager(options.prisma, agentPolicy.globalQuotaLimits),
+        metrics: options.metrics,
       });
     this.leaseDurationMs = options.leaseDurationMs ?? 15_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
@@ -247,6 +257,7 @@ export class WorkflowNodeProcessor {
     this.maxAttempts = options.maxAttempts ?? DEFAULT_RETRY_POLICY.maxAttempts;
     this.retryPolicy = options.retryPolicy ?? DEFAULT_RETRY_POLICY;
     this.randomFn = options.randomFn ?? Math.random;
+    this.metrics = options.metrics;
     this.onAfterClaim = options.onAfterClaim;
     this.onAfterEffectInFlight = options.onAfterEffectInFlight;
     this.onAfterEffectSentBeforeCommit = options.onAfterEffectSentBeforeCommit;
@@ -311,81 +322,113 @@ export class WorkflowNodeProcessor {
     let effectContext: { effectId: string; externalRef?: string } | undefined;
 
     const connector = this.connectorRegistry.get(claim.node.type);
+    const nodeStartedAt = process.hrtime.bigint();
+    this.metrics?.workerActiveJobs.inc();
+
+    // Parent-child span for initial attempt; Span Link for retries/recovery so spans
+    // never stay open across backoff waits or human approval pauses.
+    const isInitialAttempt = claim.attemptNo === 1;
+    const spanLink =
+      !isInitialAttempt && payload.traceparent
+        ? createSpanLinkFromTraceparent(payload.traceparent)
+        : null;
+    const spanParentCtx =
+      isInitialAttempt && payload.traceparent
+        ? extractContextFromTraceparent(payload.traceparent)
+        : undefined;
 
     try {
-      if (connector) {
-        const connectorRun = await this.executeConnectorNode(
-          claim,
-          connector,
-          abortController.signal,
-        );
-        executionResult = connectorRun.result;
-        effectContext = connectorRun.effectContext;
-      } else if (claim.node.type === 'aiAgent') {
-        const agentResult = await this.agentRunner.run({
-          workspaceId: claim.workspaceId,
-          runId: claim.runId,
-          nodeRunId: claim.nodeRunId,
-          nodeId: claim.nodeId,
-          node: claim.node,
-          workerId: this.workerId,
-          fenceToken: claim.fenceToken,
-          runInput: claim.runInput,
-          predecessorOutputs: claim.predecessorOutputs,
-          signal: abortController.signal,
-          resolveApiKey: async (provider: AiProviderName, credentialRef?: string) => {
-            if (!credentialRef) return undefined;
-            const resolved = await this.resolveCredentialForNode(claim, { credentialRef });
-            if (!resolved) return undefined;
-            const expectedType =
-              provider === 'gemini'
-                ? 'GEMINI_API_KEY'
-                : provider === 'groq'
-                  ? 'GROQ_API_KEY'
-                  : null;
-            if (expectedType && resolved.type !== expectedType) {
-              throw new ExecutionError(
-                'PERMANENT',
-                'CREDENTIAL_TYPE_MISMATCH',
-                `Credential type ${resolved.type} does not match AI provider "${provider}".`,
-              );
-            }
-            const rawKey = resolved.secret.apiKey;
-            return typeof rawKey === 'string' && rawKey.trim().length > 0
-              ? rawKey.trim()
-              : undefined;
+      await withSpan(
+        'worker.node.execute',
+        {
+          kind: SpanKind.CONSUMER,
+          parentContext: spanParentCtx,
+          links: spanLink ? [spanLink] : undefined,
+          attributes: {
+            'messaging.system': 'bullmq',
+            'flowforge.node_type': claim.node.type,
+            'flowforge.attempt_no': claim.attemptNo,
+            'flowforge.dispatch_generation': claim.dispatchGeneration,
+            'flowforge.continuation': isInitialAttempt ? 'initial' : 'retry_or_recovery',
           },
-          onAfterStepCheckpoint: this.onAfterAgentStepCheckpoint
-            ? (stepIndex, kind) => this.onAfterAgentStepCheckpoint!(claim, stepIndex, kind)
-            : undefined,
-          onBeforeProviderCall: this.onBeforeAgentProviderCall
-            ? (stepIndex) => this.onBeforeAgentProviderCall!(claim, stepIndex)
-            : undefined,
-        });
-        executionResult = {
-          output: agentResult.output,
-          activePorts: ['default'],
-        };
-      } else {
-        executionResult = await executeNodeWithGuards(
-          this.registry,
-          claim.node,
-          {
-            workspaceId: claim.workspaceId,
-            runId: claim.runId,
-            nodeId: claim.nodeId,
-            nodeType: claim.node.type,
-            attemptNo: claim.attemptNo,
-            fenceToken: claim.fenceToken,
-            signal: abortController.signal,
-            runInput: claim.runInput,
-            predecessorOutputs: claim.predecessorOutputs,
-            allNodeOutputs: claim.allNodeOutputs,
-            activePredecessorIds: claim.activePredecessorIds,
-          },
-          { defaultTimeoutMs: this.defaultNodeTimeoutMs },
-        );
-      }
+          tracerName: '@flowforge/worker',
+        },
+        async () => {
+          if (connector) {
+            const connectorRun = await this.executeConnectorNode(
+              claim,
+              connector,
+              abortController.signal,
+            );
+            executionResult = connectorRun.result;
+            effectContext = connectorRun.effectContext;
+          } else if (claim.node.type === 'aiAgent') {
+            const agentResult = await this.agentRunner.run({
+              workspaceId: claim.workspaceId,
+              runId: claim.runId,
+              nodeRunId: claim.nodeRunId,
+              nodeId: claim.nodeId,
+              node: claim.node,
+              workerId: this.workerId,
+              fenceToken: claim.fenceToken,
+              runInput: claim.runInput,
+              predecessorOutputs: claim.predecessorOutputs,
+              signal: abortController.signal,
+              resolveApiKey: async (provider: AiProviderName, credentialRef?: string) => {
+                if (!credentialRef) return undefined;
+                const resolved = await this.resolveCredentialForNode(claim, { credentialRef });
+                if (!resolved) return undefined;
+                const expectedType =
+                  provider === 'gemini'
+                    ? 'GEMINI_API_KEY'
+                    : provider === 'groq'
+                      ? 'GROQ_API_KEY'
+                      : null;
+                if (expectedType && resolved.type !== expectedType) {
+                  throw new ExecutionError(
+                    'PERMANENT',
+                    'CREDENTIAL_TYPE_MISMATCH',
+                    `Credential type ${resolved.type} does not match AI provider "${provider}".`,
+                  );
+                }
+                const rawKey = resolved.secret.apiKey;
+                return typeof rawKey === 'string' && rawKey.trim().length > 0
+                  ? rawKey.trim()
+                  : undefined;
+              },
+              onAfterStepCheckpoint: this.onAfterAgentStepCheckpoint
+                ? (stepIndex, kind) => this.onAfterAgentStepCheckpoint!(claim, stepIndex, kind)
+                : undefined,
+              onBeforeProviderCall: this.onBeforeAgentProviderCall
+                ? (stepIndex) => this.onBeforeAgentProviderCall!(claim, stepIndex)
+                : undefined,
+            });
+            executionResult = {
+              output: agentResult.output,
+              activePorts: ['default'],
+            };
+          } else {
+            executionResult = await executeNodeWithGuards(
+              this.registry,
+              claim.node,
+              {
+                workspaceId: claim.workspaceId,
+                runId: claim.runId,
+                nodeId: claim.nodeId,
+                nodeType: claim.node.type,
+                attemptNo: claim.attemptNo,
+                fenceToken: claim.fenceToken,
+                signal: abortController.signal,
+                runInput: claim.runInput,
+                predecessorOutputs: claim.predecessorOutputs,
+                allNodeOutputs: claim.allNodeOutputs,
+                activePredecessorIds: claim.activePredecessorIds,
+              },
+              { defaultTimeoutMs: this.defaultNodeTimeoutMs },
+            );
+          }
+        },
+      );
     } catch (error) {
       if (
         error &&
@@ -414,9 +457,11 @@ export class WorkflowNodeProcessor {
       }
     } finally {
       clearInterval(heartbeatTimer);
+      this.metrics?.workerActiveJobs.dec();
     }
 
-    return this.commitFencedResult({
+    const nodeDurationSec = Number(process.hrtime.bigint() - nodeStartedAt) / 1e9;
+    const outcome = await this.commitFencedResult({
       workspaceId: claim.workspaceId,
       runId: claim.runId,
       nodeRunId: claim.nodeRunId,
@@ -430,6 +475,17 @@ export class WorkflowNodeProcessor {
       error: executionError,
       effectContext,
     });
+    this.metrics?.nodeExecutionsTotal.labels(claim.node.type, outcome.status).inc();
+    this.metrics?.nodeExecutionDurationSeconds
+      .labels(claim.node.type, outcome.status)
+      .observe(nodeDurationSec);
+    if (outcome.status === 'retried' && executionError) {
+      this.metrics?.nodeRetriesTotal.labels(executionError.errorClass).inc();
+    }
+    if (outcome.status === 'stale_rejected') {
+      this.metrics?.staleFenceRejectionsTotal.inc();
+    }
+    return outcome;
   }
 
   private async executeHumanApprovalNode(claim: ClaimedNodeSnapshot): Promise<ProcessJobOutcome> {
@@ -766,6 +822,18 @@ export class WorkflowNodeProcessor {
             },
           },
         });
+
+        void withSpan(
+          'approval.pause',
+          {
+            tracerName: '@flowforge/worker',
+            attributes: {
+              'flowforge.connector.kind': built.connectorKind,
+              'flowforge.transport.mode': transportMode,
+            },
+          },
+          async () => undefined,
+        );
 
         return {
           status: 'waiting_approval' as const,
@@ -1640,20 +1708,49 @@ export class WorkflowNodeProcessor {
 
     // Phase 2: External side-effect call executes strictly OUTSIDE any DB transaction.
     let output;
+    const effectStartedAt = process.hrtime.bigint();
     try {
-      output = await connector.execute(cfg, {
-        workspaceId: claim.workspaceId,
-        runId: claim.runId,
-        nodeId: claim.nodeId,
-        logicalEffectKey,
-        credential,
-        transportMode: prep.transportMode,
-        policy: { ...this.connectorPolicy, requestTimeoutMs: nodeTimeoutMs },
-        signal: combinedSignal,
-        refContext,
-        authorizationGrant: prep.authorizationGrant,
-      });
+      output = await withSpan(
+        'effect.execute',
+        {
+          kind: SpanKind.CLIENT,
+          tracerName: '@flowforge/worker',
+          attributes: {
+            'flowforge.connector.kind': connector.connectorKind,
+            'flowforge.transport.mode': prep.transportMode,
+          },
+        },
+        async () =>
+          connector.execute(cfg, {
+            workspaceId: claim.workspaceId,
+            runId: claim.runId,
+            nodeId: claim.nodeId,
+            logicalEffectKey,
+            credential,
+            transportMode: prep.transportMode,
+            policy: { ...this.connectorPolicy, requestTimeoutMs: nodeTimeoutMs },
+            signal: combinedSignal,
+            refContext,
+            authorizationGrant: prep.authorizationGrant,
+          }),
+      );
+      const effectDurationSec = Number(process.hrtime.bigint() - effectStartedAt) / 1e9;
+      this.metrics?.effectsTotal
+        .labels(connector.connectorKind, prep.transportMode, 'confirmed')
+        .inc();
+      this.metrics?.connectorDurationSeconds
+        .labels(connector.connectorKind, prep.transportMode, 'confirmed')
+        .observe(effectDurationSec);
     } catch (inner) {
+      const effectDurationSec = Number(process.hrtime.bigint() - effectStartedAt) / 1e9;
+      const classified = classifyExecutionError(inner);
+      this.metrics?.effectsTotal.labels(connector.connectorKind, prep.transportMode, 'error').inc();
+      this.metrics?.connectorDurationSeconds
+        .labels(connector.connectorKind, prep.transportMode, 'error')
+        .observe(effectDurationSec);
+      this.metrics?.connectorErrorsTotal
+        .labels(connector.connectorKind, classified.errorClass)
+        .inc();
       const wrapped = { __effectId: prep.effectId, __inner: inner };
       throw wrapped;
     }
@@ -2019,6 +2116,8 @@ export class WorkflowNodeProcessor {
           stopReason: true,
           errorCode: true,
           errorMessage: true,
+          startedAt: true,
+          createdAt: true,
           workflowVersion: { select: { definition: true } },
         },
       });
@@ -2573,6 +2672,11 @@ export class WorkflowNodeProcessor {
             where: { id: run.id },
             data: { status: finalStatus, completedAt: now },
           });
+          this.metrics?.workflowRunsCompletedTotal.labels(finalStatus).inc();
+          const startRef = run.startedAt ?? run.createdAt;
+          this.metrics?.workflowRunDurationSeconds
+            .labels(finalStatus)
+            .observe(Math.max(0, (now.getTime() - startRef.getTime()) / 1000));
           events.push({
             type: `run.${finalStatus.toLowerCase()}`,
             payload: { runId: run.id },
@@ -2926,6 +3030,11 @@ export class WorkflowNodeProcessor {
           where: { id: run.id },
           data: { status: finalStatus, completedAt: now },
         });
+        this.metrics?.workflowRunsCompletedTotal.labels(finalStatus).inc();
+        const startRef = run.startedAt ?? run.createdAt;
+        this.metrics?.workflowRunDurationSeconds
+          .labels(finalStatus)
+          .observe(Math.max(0, (now.getTime() - startRef.getTime()) / 1000));
         events.push({
           type: `run.${finalStatus.toLowerCase()}`,
           payload: { reason: stopReason, errorCode: err.code },

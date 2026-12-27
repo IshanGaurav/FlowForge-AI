@@ -1,9 +1,8 @@
-const SENSITIVE_URL_PATTERN = /(postgres(?:ql)?|rediss?):\/\/[^\s"']+/gi;
-const SENSITIVE_KV_PATTERN =
-  /(password|passwd|pwd|secret|token|apikey|api_key)\s*[:=]\s*[^\s,;]+/gi;
+import { redactSensitiveString } from './redact';
 
 /**
- * Produces a safe, sanitized diagnostic string stripped of connection URLs and credentials.
+ * Produces a safe, sanitized diagnostic string stripped of connection URLs,
+ * Bearer tokens, inline credentials, private keys, and provider-shaped secrets.
  */
 export function sanitizeErrorMessage(error: unknown, fallback = 'Unexpected error'): string {
   const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : fallback;
@@ -13,8 +12,5 @@ export function sanitizeErrorMessage(error: unknown, fallback = 'Unexpected erro
     return fallback;
   }
 
-  return trimmed
-    .replace(SENSITIVE_URL_PATTERN, '$1://[REDACTED]')
-    .replace(SENSITIVE_KV_PATTERN, '$1=[REDACTED]')
-    .slice(0, 240);
+  return redactSensitiveString(trimmed, 240);
 }
