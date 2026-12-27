@@ -88,7 +88,13 @@ export const NODE_RUN_TRANSITIONS: Readonly<Record<NodeRunStatus, ReadonlySet<No
     'NEEDS_REVIEW',
   ]),
   RETRY_WAIT: new Set<NodeRunStatus>(['READY', 'CANCELLED', 'FAILED']),
-  WAITING_APPROVAL: new Set<NodeRunStatus>(['SUCCEEDED', 'FAILED', 'CANCELLED', 'NEEDS_REVIEW']),
+  WAITING_APPROVAL: new Set<NodeRunStatus>([
+    'SUCCEEDED',
+    'FAILED',
+    'SKIPPED',
+    'CANCELLED',
+    'NEEDS_REVIEW',
+  ]),
   SUCCEEDED: new Set<NodeRunStatus>(),
   FAILED: new Set<NodeRunStatus>(),
   SKIPPED: new Set<NodeRunStatus>(),
@@ -193,7 +199,9 @@ export function evaluateWorkflowRunFinalStatus(
   if (
     hasFailed ||
     input.stopReason === 'NODE_FAILED' ||
-    input.stopReason === 'LEASE_BUDGET_EXHAUSTED'
+    input.stopReason === 'LEASE_BUDGET_EXHAUSTED' ||
+    input.stopReason === 'APPROVAL_REJECTED' ||
+    input.stopReason === 'APPROVAL_EXPIRED'
   ) {
     return 'FAILED';
   }
@@ -207,4 +215,42 @@ export function evaluateWorkflowRunFinalStatus(
   }
 
   return 'FAILED';
+}
+
+/**
+ * Evaluates non-terminal run transitions between `RUNNING` and `WAITING_APPROVAL`.
+ *
+ * Invariant: A workflow run enters `WAITING_APPROVAL` ONLY when zero `READY`, `RUNNING`,
+ * or `RETRY_WAIT` nodes remain and at least one node is `WAITING_APPROVAL`.
+ * Independent parallel branches therefore continue progressing before the run pauses.
+ */
+export function evaluateWorkflowRunNonTerminalStatus(input: {
+  readonly currentRunStatus: WorkflowRunStatus;
+  readonly stopReason: string | null;
+  readonly nodeStatuses: readonly NodeRunStatus[];
+}): 'WAITING_APPROVAL' | 'RUNNING' | null {
+  if (input.stopReason !== null || isTerminalWorkflowRunStatus(input.currentRunStatus)) {
+    return null;
+  }
+  if (input.currentRunStatus === 'CANCEL_REQUESTED') {
+    return null;
+  }
+
+  let hasActiveWork = false;
+  let hasWaitingApproval = false;
+  for (const status of input.nodeStatuses) {
+    if (status === 'READY' || status === 'RUNNING' || status === 'RETRY_WAIT') {
+      hasActiveWork = true;
+    } else if (status === 'WAITING_APPROVAL') {
+      hasWaitingApproval = true;
+    }
+  }
+
+  if (input.currentRunStatus === 'RUNNING' && hasWaitingApproval && !hasActiveWork) {
+    return 'WAITING_APPROVAL';
+  }
+  if (input.currentRunStatus === 'WAITING_APPROVAL' && hasActiveWork) {
+    return 'RUNNING';
+  }
+  return null;
 }

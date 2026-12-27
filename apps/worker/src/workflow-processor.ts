@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   AtomicQuotaManager,
   DurableAgentRunner,
@@ -8,12 +8,14 @@ import {
 import {
   COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
   CredentialMetadataSchema,
+  NormalizedActionProposalSchema,
   WorkflowNodeJobPayloadSchema,
   type AiProviderName,
   type CredentialType,
   type EdgeRunState,
   type ExecutionErrorClass,
   type NodeRunStatus,
+  type NormalizedActionProposal,
   type WorkflowDefinition,
   type WorkflowNode,
   type WorkflowRunStatus,
@@ -22,6 +24,8 @@ import {
   computeEffectRequestDigest,
   computeLogicalEffectKey,
   createDefaultConnectorRegistry,
+  mintConnectorAuthorizationGrant,
+  type ConnectorAuthorizationGrant,
   type ConnectorPolicy,
   type ConnectorRegistry,
   type CredentialCipher,
@@ -40,13 +44,19 @@ import {
 import {
   DEFAULT_RETRY_POLICY,
   ExecutionError,
+  buildApprovalTargetMap,
+  buildNormalizedActionProposal,
   classifyExecutionError,
+  computeProposalDigest,
   createDefaultNodeExecutorRegistry,
   evaluateRetryDecision,
   evaluateWorkflowRunFinalStatus,
+  evaluateWorkflowRunNonTerminalStatus,
   executeNodeWithGuards,
+  findHumanApprovalNodesTargetingAction,
   planFailureStop,
   resolveAfterNodeSuccess,
+  verifyProposalMatchesNodeConfig,
   type NodeExecutorRegistry,
   type NodeResult,
   type RetryPolicyConfig,
@@ -55,11 +65,14 @@ import type { Logger } from '@flowforge/telemetry';
 
 export interface ClaimedNodeSnapshot {
   readonly workspaceId: string;
+  readonly workflowId: string;
+  readonly workflowVersionId: string;
   readonly runId: string;
   readonly nodeRunId: string;
   readonly nodeId: string;
   readonly nodeType: string;
   readonly node: WorkflowNode;
+  readonly workflowDefinition: WorkflowDefinition;
   readonly attemptNo: number;
   readonly dispatchGeneration: number;
   readonly fenceToken: bigint;
@@ -72,6 +85,7 @@ export interface ClaimedNodeSnapshot {
 
 export type ProcessJobOutcome =
   | { readonly status: 'completed'; readonly nodeId: string; readonly fenceToken: string }
+  | { readonly status: 'waiting_approval'; readonly nodeId: string; readonly approvalId: string }
   | { readonly status: 'retried'; readonly nodeId: string; readonly attemptNo: number }
   | { readonly status: 'failed'; readonly nodeId: string; readonly errorCode: string }
   | { readonly status: 'needs_review'; readonly nodeId: string; readonly errorCode: string }
@@ -262,6 +276,10 @@ export class WorkflowNodeProcessor {
       await this.onAfterClaim(claim);
     }
 
+    if (claim.node.type === 'humanApproval') {
+      return this.executeHumanApprovalNode(claim);
+    }
+
     const abortController = new AbortController();
     let leaseLostDuringExecution = false;
 
@@ -414,18 +432,368 @@ export class WorkflowNodeProcessor {
     });
   }
 
-  private async resolveCredentialForNode(
-    claim: ClaimedNodeSnapshot,
-    cfg: Record<string, unknown>,
-  ): Promise<ResolvedCredential | undefined> {
-    const credRef =
-      typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
-        ? cfg.credentialRef.trim()
-        : null;
-    if (!credRef) {
-      return undefined;
-    }
+  private async executeHumanApprovalNode(claim: ClaimedNodeSnapshot): Promise<ProcessJobOutcome> {
+    try {
+      const cfg = asPlainObject(claim.node.config);
+      const summary = String(cfg.summary ?? '').trim();
+      const targetActionNodeId =
+        typeof cfg.targetActionNodeId === 'string' ? cfg.targetActionNodeId.trim() : '';
+      const proposalSourceNodeId =
+        typeof cfg.proposalSourceNodeId === 'string' ? cfg.proposalSourceNodeId.trim() : '';
+      const expiryMinutes =
+        typeof cfg.expiryMinutes === 'number' &&
+        Number.isInteger(cfg.expiryMinutes) &&
+        cfg.expiryMinutes >= 5 &&
+        cfg.expiryMinutes <= 10080
+          ? cfg.expiryMinutes
+          : 1440;
+      const rejectionBehavior =
+        cfg.rejectionBehavior === 'skip_target' ? 'skip_target' : 'fail_run';
 
+      if (!targetActionNodeId) {
+        throw new ExecutionError(
+          'PERMANENT',
+          'MISSING_APPROVAL_TARGET_ACTION',
+          `Human approval node "${claim.nodeId}" is missing targetActionNodeId.`,
+        );
+      }
+
+      const targetNodeDef = claim.workflowDefinition.nodes.find((n) => n.id === targetActionNodeId);
+      if (!targetNodeDef) {
+        throw new ExecutionError(
+          'PERMANENT',
+          'INVALID_APPROVAL_TARGET_NODE',
+          `Target action node "${targetActionNodeId}" not found in immutable workflow version.`,
+        );
+      }
+
+      const targetNodeRun = await this.prisma.nodeRun.findUnique({
+        where: { runId_nodeId: { runId: claim.runId, nodeId: targetActionNodeId } },
+        select: { id: true },
+      });
+      if (!targetNodeRun) {
+        throw new ExecutionError(
+          'PERMANENT',
+          'INVALID_APPROVAL_TARGET_NODE',
+          `Target action node run "${targetActionNodeId}" not found for this run.`,
+        );
+      }
+
+      const targetCfg = asPlainObject(targetNodeDef.config);
+      const credRef =
+        typeof targetCfg.credentialRef === 'string' && targetCfg.credentialRef.trim().length > 0
+          ? targetCfg.credentialRef.trim()
+          : null;
+
+      let credentialId: string | null = null;
+      let credentialVersion: number | null = null;
+      let credentialKeyVersion: string | null = null;
+      let transportMode: 'fixture' | 'live' = 'live';
+
+      if (credRef) {
+        const credRow = await this.prisma.credential.findFirst({
+          where: { id: credRef, workspaceId: claim.workspaceId },
+          select: {
+            id: true,
+            type: true,
+            isFixture: true,
+            secretVersion: true,
+            keyVersion: true,
+            revokedAt: true,
+          },
+        });
+        if (!credRow) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'CREDENTIAL_NOT_FOUND',
+            `Target credential "${credRef}" was not found in this workspace.`,
+          );
+        }
+        if (credRow.revokedAt !== null) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'CREDENTIAL_REVOKED',
+            'Target credential has been revoked; cannot request approval.',
+          );
+        }
+        const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[targetNodeDef.type];
+        if (allowedTypes && !allowedTypes.includes(credRow.type as CredentialType)) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'CREDENTIAL_TYPE_MISMATCH',
+            `Credential type ${credRow.type} is incompatible with ${targetNodeDef.type}.`,
+          );
+        }
+        credentialId = credRow.id;
+        credentialVersion = credRow.secretVersion;
+        credentialKeyVersion = credRow.keyVersion;
+        transportMode = credRow.isFixture ? 'fixture' : 'live';
+      }
+
+      const prev =
+        claim.activePredecessorIds.length === 1
+          ? (claim.predecessorOutputs[claim.activePredecessorIds[0]!] ?? {})
+          : {};
+
+      const built = buildNormalizedActionProposal({
+        workspaceId: claim.workspaceId,
+        runId: claim.runId,
+        workflowVersionId: claim.workflowVersionId,
+        targetActionNodeRunId: targetNodeRun.id,
+        targetNode: targetNodeDef,
+        transportMode,
+        credentialId,
+        credentialVersion,
+        refContext: {
+          input: claim.runInput,
+          prev,
+          nodes: claim.allNodeOutputs,
+        },
+      });
+
+      // Capture AI provenance metadata if the proposal originates from an AI agent node.
+      let sourceProvider: string | null = null;
+      let sourceModel: string | null = null;
+      let sourceIsMock = false;
+      const sourceNodeRun = proposalSourceNodeId
+        ? await this.prisma.nodeRun.findUnique({
+            where: { runId_nodeId: { runId: claim.runId, nodeId: proposalSourceNodeId } },
+            select: { id: true },
+          })
+        : null;
+      const agentStep = await this.prisma.agentStep.findFirst({
+        where: {
+          workspaceId: claim.workspaceId,
+          runId: claim.runId,
+          ...(sourceNodeRun ? { nodeRunId: sourceNodeRun.id } : {}),
+          kind: { in: ['FINAL_OUTPUT', 'MODEL_CALL'] },
+        },
+        orderBy: [{ createdAt: 'desc' }],
+        select: { provider: true, model: true, isMock: true },
+      });
+      if (agentStep) {
+        sourceProvider = agentStep.provider;
+        sourceModel = agentStep.model;
+        sourceIsMock = agentStep.isMock;
+      }
+
+      return await this.prisma.$transaction(async (tx) => {
+        const locked = await lockWorkflowRunForUpdate(tx, claim.workspaceId, claim.runId);
+        if (!locked) {
+          return {
+            status: 'stale_rejected' as const,
+            nodeId: claim.nodeId,
+            fenceToken: claim.fenceToken.toString(),
+          };
+        }
+        const now = await getDbNow(tx);
+        const run = await tx.workflowRun.findUnique({
+          where: { id: claim.runId },
+          select: { status: true, stopReason: true },
+        });
+        const nodeRun = await tx.nodeRun.findUnique({ where: { id: claim.nodeRunId } });
+        const leaseCheck = await tx.$queryRaw<Array<{ lease_valid: boolean }>>`
+          SELECT ("lease_until" IS NOT NULL AND "lease_until" > NOW()) AS "lease_valid"
+          FROM "node_runs"
+          WHERE "id" = ${claim.nodeRunId}::uuid
+        `;
+        const leaseValid = leaseCheck[0]?.lease_valid === true;
+
+        if (
+          !run ||
+          !nodeRun ||
+          run.status === 'SUCCEEDED' ||
+          run.status === 'FAILED' ||
+          run.status === 'CANCELLED' ||
+          run.status === 'NEEDS_REVIEW' ||
+          run.status === 'CANCEL_REQUESTED' ||
+          run.stopReason !== null ||
+          nodeRun.status !== 'RUNNING' ||
+          nodeRun.leaseOwner !== this.workerId ||
+          nodeRun.fenceToken !== claim.fenceToken ||
+          nodeRun.dispatchGeneration !== claim.dispatchGeneration ||
+          !leaseValid
+        ) {
+          return {
+            status: 'stale_rejected' as const,
+            nodeId: claim.nodeId,
+            fenceToken: claim.fenceToken.toString(),
+          };
+        }
+
+        const existingApproval = await tx.approval.findFirst({
+          where: {
+            workspaceId: claim.workspaceId,
+            runId: claim.runId,
+            approvalNodeRunId: claim.nodeRunId,
+            targetActionNodeRunId: targetNodeRun.id,
+          },
+          select: { id: true, status: true, expiresAt: true },
+        });
+
+        const expiresAt =
+          existingApproval?.expiresAt ?? new Date(now.getTime() + expiryMinutes * 60_000);
+        const approval =
+          existingApproval ??
+          (await tx.approval.create({
+            data: {
+              workspaceId: claim.workspaceId,
+              runId: claim.runId,
+              workflowId: claim.workflowId,
+              workflowVersionId: claim.workflowVersionId,
+              approvalNodeRunId: claim.nodeRunId,
+              approvalNodeId: claim.nodeId,
+              targetActionNodeRunId: targetNodeRun.id,
+              targetActionNodeId: targetActionNodeId,
+              connectorKind: built.connectorKind,
+              operation: built.operation,
+              destination: built.destination,
+              credentialId,
+              credentialVersion,
+              credentialKeyVersion,
+              transportMode,
+              summary: summary || `Approve ${built.operation} on ${built.destination}`,
+              rejectionBehavior,
+              sourceProvider,
+              sourceModel,
+              sourceIsMock,
+              normalizedProposal: built.proposal as unknown as Prisma.InputJsonValue,
+              proposalDigest: built.digest,
+              status: 'PENDING',
+              expiresAt,
+            },
+            select: { id: true, status: true, expiresAt: true },
+          }));
+
+        await tx.nodeAttempt.updateMany({
+          where: { nodeRunId: nodeRun.id, fenceToken: claim.fenceToken },
+          data: { status: 'SUCCEEDED', completedAt: now },
+        });
+
+        // Immediately release worker lease while awaiting human decision.
+        await tx.nodeRun.update({
+          where: { id: nodeRun.id },
+          data: {
+            status: 'WAITING_APPROVAL',
+            leaseOwner: null,
+            leaseUntil: null,
+            nextAttemptAt: null,
+            output: {
+              approvalId: approval.id,
+              status: approval.status,
+              proposalDigest: built.digest,
+              targetActionNodeId,
+              operation: built.operation,
+              destination: built.destination,
+              transportMode,
+              expiresAt: expiresAt.toISOString(),
+            } as Prisma.InputJsonValue,
+          },
+        });
+
+        const allNodes = await tx.nodeRun.findMany({
+          where: { runId: claim.runId },
+          select: { status: true },
+        });
+        const nextNonTerminal = evaluateWorkflowRunNonTerminalStatus({
+          currentRunStatus: run.status as WorkflowRunStatus,
+          stopReason: run.stopReason,
+          nodeStatuses: allNodes.map((n) => n.status as NodeRunStatus),
+        });
+
+        const events: Array<{ type: string; payload: Record<string, unknown> }> = [
+          {
+            type: 'approval.requested',
+            payload: {
+              approvalId: approval.id,
+              nodeId: claim.nodeId,
+              nodeRunId: claim.nodeRunId,
+              targetActionNodeId,
+              connectorKind: built.connectorKind,
+              operation: built.operation,
+              destination: built.destination,
+              transportMode,
+              proposalDigest: built.digest,
+              expiresAt: expiresAt.toISOString(),
+              sourceProvider,
+              sourceModel,
+              sourceIsMock,
+            },
+          },
+          {
+            type: 'node.waiting_approval',
+            payload: {
+              nodeId: claim.nodeId,
+              nodeRunId: claim.nodeRunId,
+              approvalId: approval.id,
+              targetActionNodeId,
+              expiresAt: expiresAt.toISOString(),
+            },
+          },
+        ];
+
+        if (nextNonTerminal === 'WAITING_APPROVAL') {
+          await tx.workflowRun.update({
+            where: { id: claim.runId },
+            data: { status: 'WAITING_APPROVAL' },
+          });
+          events.push({
+            type: 'run.waiting_approval',
+            payload: { approvalId: approval.id, nodeId: claim.nodeId },
+          });
+        }
+
+        await appendExecutionEvents(tx, claim.workspaceId, claim.runId, events);
+
+        await tx.auditEvent.create({
+          data: {
+            workspaceId: claim.workspaceId,
+            actorUserId: null,
+            action: 'approval.requested',
+            resourceType: 'approval',
+            resourceId: approval.id,
+            metadata: {
+              runId: claim.runId,
+              workflowVersionId: claim.workflowVersionId,
+              approvalNodeId: claim.nodeId,
+              targetActionNodeId,
+              connectorKind: built.connectorKind,
+              operation: built.operation,
+              destination: built.destination,
+              transportMode,
+              proposalDigest: built.digest,
+              expiresAt: expiresAt.toISOString(),
+            },
+          },
+        });
+
+        return {
+          status: 'waiting_approval' as const,
+          nodeId: claim.nodeId,
+          approvalId: approval.id,
+        };
+      });
+    } catch (error) {
+      const execErr = classifyExecutionError(error);
+      return this.commitFencedResult({
+        workspaceId: claim.workspaceId,
+        runId: claim.runId,
+        nodeRunId: claim.nodeRunId,
+        nodeId: claim.nodeId,
+        attemptNo: claim.attemptNo,
+        dispatchGeneration: claim.dispatchGeneration,
+        fenceToken: claim.fenceToken,
+        workerId: this.workerId,
+        maxAttempts: 1,
+        error: new ExecutionError('PERMANENT', execErr.code, execErr.message),
+      });
+    }
+  }
+
+  private async decryptCredentialForNode(
+    claim: ClaimedNodeSnapshot,
+    credRef: string,
+  ): Promise<ResolvedCredential> {
     const row = await this.prisma.credential.findFirst({
       where: { id: credRef, workspaceId: claim.workspaceId },
     });
@@ -490,6 +858,20 @@ export class WorkflowNodeProcessor {
     };
   }
 
+  private async resolveCredentialForNode(
+    claim: ClaimedNodeSnapshot,
+    cfg: Record<string, unknown>,
+  ): Promise<ResolvedCredential | undefined> {
+    const credRef =
+      typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+        ? cfg.credentialRef.trim()
+        : null;
+    if (!credRef) {
+      return undefined;
+    }
+    return this.decryptCredentialForNode(claim, credRef);
+  }
+
   private async executeConnectorNode(
     claim: ClaimedNodeSnapshot,
     connector: NonNullable<ReturnType<ConnectorRegistry['get']>>,
@@ -499,29 +881,7 @@ export class WorkflowNodeProcessor {
     effectContext?: { effectId: string; externalRef?: string };
   }> {
     const cfg = asPlainObject(claim.node.config);
-    const credential = await this.resolveCredentialForNode(claim, cfg);
-    const transportMode = credential?.isFixture ? 'fixture' : 'live';
     const sideEffecting = connector.isSideEffecting(cfg);
-
-    if (transportMode === 'fixture' && !this.connectorPolicy.fixtureModeEnabled) {
-      throw new ExecutionError(
-        'PERMANENT',
-        'FIXTURE_MODE_DISABLED',
-        'Connector fixture mode is disabled on this worker.',
-      );
-    }
-
-    if (sideEffecting && transportMode === 'live' && !this.connectorPolicy.allowLiveWrites) {
-      throw new ExecutionError(
-        'PERMANENT',
-        'LIVE_WRITE_APPROVAL_REQUIRED',
-        `Node "${claim.nodeId}" (${claim.node.type}) would perform a live external write, which is gated until Phase 8 approval workflows.`,
-      );
-    }
-
-    if (this.connectorQuota) {
-      await this.connectorQuota.consumeOrThrow(claim.workspaceId, connector.connectorKind);
-    }
 
     const prev =
       claim.activePredecessorIds.length === 1
@@ -547,6 +907,18 @@ export class WorkflowNodeProcessor {
     const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(nodeTimeoutMs)]);
 
     if (!sideEffecting) {
+      const credential = await this.resolveCredentialForNode(claim, cfg);
+      const transportMode = credential?.isFixture ? 'fixture' : 'live';
+      if (transportMode === 'fixture' && !this.connectorPolicy.fixtureModeEnabled) {
+        throw new ExecutionError(
+          'PERMANENT',
+          'FIXTURE_MODE_DISABLED',
+          'Connector fixture mode is disabled on this worker.',
+        );
+      }
+      if (this.connectorQuota) {
+        await this.connectorQuota.consumeOrThrow(claim.workspaceId, connector.connectorKind);
+      }
       const output = await connector.execute(cfg, {
         workspaceId: claim.workspaceId,
         runId: claim.runId,
@@ -561,8 +933,17 @@ export class WorkflowNodeProcessor {
       return { result: { output: output.output, activePorts: ['default'] } };
     }
 
+    const credRef =
+      typeof cfg.credentialRef === 'string' && cfg.credentialRef.trim().length > 0
+        ? cfg.credentialRef.trim()
+        : null;
+    const governed =
+      findHumanApprovalNodesTargetingAction(claim.workflowDefinition, claim.nodeId).length > 0;
+
     // 3-Phase External Effect Protocol for side-effecting connectors:
-    // Phase 1: Atomically record INTENT_RECORDED -> IN_FLIGHT under workflow_runs lock.
+    // Phase 1: Atomically verify post-approval validity (invalidating stale approvals
+    // without losing decision history) and record INTENT_RECORDED -> IN_FLIGHT under
+    // workflow_runs lock. Credential ciphertext is NOT decrypted until after commit.
     const requestDigest = computeEffectRequestDigest({
       connectorKind: connector.connectorKind,
       action,
@@ -582,7 +963,11 @@ export class WorkflowNodeProcessor {
       const now = await getDbNow(tx);
       const run = await tx.workflowRun.findUnique({
         where: { id: claim.runId },
-        select: { status: true, stopReason: true },
+        select: {
+          status: true,
+          stopReason: true,
+          workflow: { select: { archivedAt: true } },
+        },
       });
       const nodeRun = await tx.nodeRun.findUnique({ where: { id: claim.nodeRunId } });
       const leaseCheck = await tx.$queryRaw<Array<{ lease_valid: boolean }>>`
@@ -609,6 +994,25 @@ export class WorkflowNodeProcessor {
         );
       }
 
+      const freshCred = credRef
+        ? await tx.credential.findFirst({
+            where: { id: credRef, workspaceId: claim.workspaceId },
+            select: {
+              id: true,
+              type: true,
+              label: true,
+              metadata: true,
+              secretVersion: true,
+              keyVersion: true,
+              isFixture: true,
+              revokedAt: true,
+            },
+          })
+        : null;
+
+      const transportMode: 'fixture' | 'live' = freshCred?.isFixture ? 'fixture' : 'live';
+      const requiresApproval = transportMode === 'live' || governed;
+
       const existing = await tx.effect.findUnique({
         where: {
           workspaceId_logicalEffectKey: {
@@ -617,6 +1021,349 @@ export class WorkflowNodeProcessor {
           },
         },
       });
+
+      const deny = async (
+        code: string,
+        message: string,
+        invalidateId?: string,
+        invalidateReason?: string,
+      ) => {
+        if (invalidateId) {
+          await tx.approval.update({
+            where: { id: invalidateId },
+            data: {
+              status: 'INVALIDATED',
+              invalidatedAt: now,
+              invalidationReason: (invalidateReason ?? message).slice(0, 256),
+            },
+          });
+          await appendExecutionEvents(tx, claim.workspaceId, claim.runId, [
+            {
+              type: 'approval.invalidated',
+              payload: {
+                approvalId: invalidateId,
+                nodeId: claim.nodeId,
+                reason: code,
+              },
+            },
+          ]);
+          await tx.auditEvent.create({
+            data: {
+              workspaceId: claim.workspaceId,
+              actorUserId: null,
+              action: 'approval.invalidated',
+              resourceType: 'approval',
+              resourceId: invalidateId,
+              metadata: {
+                runId: claim.runId,
+                nodeId: claim.nodeId,
+                errorCode: code,
+                reason: sanitizeErrorMessage(invalidateReason ?? message, 240),
+              },
+            },
+          });
+        }
+        await tx.auditEvent.create({
+          data: {
+            workspaceId: claim.workspaceId,
+            actorUserId: null,
+            action: 'effect.authorization_denied',
+            resourceType: invalidateId ? 'approval' : 'node_run',
+            resourceId: invalidateId ?? claim.nodeRunId,
+            metadata: {
+              runId: claim.runId,
+              nodeId: claim.nodeId,
+              logicalEffectKey,
+              errorCode: code,
+              reason: sanitizeErrorMessage(message, 240),
+            },
+          },
+        });
+        return { kind: 'denied' as const, code, message };
+      };
+
+      // Post-approval authorization & invalidation checks enforced atomically inside Phase 1 TX.
+      let authorizedApproval: {
+        id: string;
+        decidedByUserId: string;
+        decidedAt: Date;
+        proposalDigest: string;
+        proposal: NormalizedActionProposal;
+      } | null = null;
+
+      if (requiresApproval) {
+        const approvalRow = await tx.approval.findFirst({
+          where: {
+            workspaceId: claim.workspaceId,
+            runId: claim.runId,
+            targetActionNodeRunId: claim.nodeRunId,
+            status: 'APPROVED',
+          },
+          orderBy: { decidedAt: 'desc' },
+        });
+
+        if (!approvalRow) {
+          return deny(
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            `Action node "${claim.nodeId}" lacks an active APPROVED exact-action authorization for this run.`,
+          );
+        }
+
+        if (
+          approvalRow.decision !== 'APPROVE' ||
+          approvalRow.decidedAt === null ||
+          approvalRow.decidedByUserId === null ||
+          approvalRow.invalidatedAt !== null
+        ) {
+          return deny(
+            'APPROVAL_NOT_VALID',
+            'Approval record does not carry a valid un-invalidated APPROVE decision.',
+            approvalRow.id,
+            'Invalid approval decision state.',
+          );
+        }
+
+        if (
+          approvalRow.workflowVersionId !== claim.workflowVersionId ||
+          approvalRow.targetActionNodeId !== claim.nodeId
+        ) {
+          return deny(
+            'APPROVAL_BINDING_MISMATCH',
+            'Approval workflow version or target node does not match current execution.',
+            approvalRow.id,
+            'Workflow version or target node binding mismatch.',
+          );
+        }
+
+        if (existing === null && approvalRow.expiresAt.getTime() <= now.getTime()) {
+          return deny(
+            'APPROVAL_EXPIRED_BEFORE_EXECUTION',
+            'Approval authorization expired before first external submission.',
+            approvalRow.id,
+            'Approval authorization expired before execution.',
+          );
+        }
+
+        if (run.workflow?.archivedAt !== null) {
+          return deny(
+            'WORKFLOW_ARCHIVED',
+            'Workflow was archived after approval was granted; refusing external mutation.',
+            approvalRow.id,
+            'Workflow archived post-approval.',
+          );
+        }
+
+        if (transportMode === 'live' && !this.connectorPolicy.allowLiveWrites) {
+          return deny(
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            `Node "${claim.nodeId}" (${claim.node.type}) would perform a live external write, which is disabled by server policy (CONNECTOR_LIVE_WRITES_ENABLED=false).`,
+            approvalRow.id,
+            'Live external writes disabled by server policy.',
+          );
+        }
+
+        if (transportMode === 'fixture' && !this.connectorPolicy.fixtureModeEnabled) {
+          return deny(
+            'FIXTURE_MODE_DISABLED',
+            'Connector fixture mode is disabled on this worker.',
+            approvalRow.id,
+            'Fixture mode disabled by server policy.',
+          );
+        }
+
+        if (approvalRow.transportMode !== transportMode) {
+          return deny(
+            'APPROVAL_TRANSPORT_MISMATCH',
+            'Credential transport mode changed after approval was granted.',
+            approvalRow.id,
+            'Credential transport mode changed.',
+          );
+        }
+
+        if (approvalRow.credentialId !== credRef) {
+          return deny(
+            'APPROVAL_INVALIDATED_CREDENTIAL_CHANGED',
+            'Target credential reference changed after approval.',
+            approvalRow.id,
+            'Credential reference mismatch.',
+          );
+        }
+
+        if (credRef) {
+          if (
+            !freshCred ||
+            freshCred.revokedAt !== null ||
+            freshCred.secretVersion !== approvalRow.credentialVersion ||
+            freshCred.keyVersion !== approvalRow.credentialKeyVersion ||
+            (freshCred.isFixture ? 'fixture' : 'live') !== approvalRow.transportMode
+          ) {
+            return deny(
+              'APPROVAL_INVALIDATED_CREDENTIAL_CHANGED',
+              'Bound credential was revoked, rotated, or modified after approval.',
+              approvalRow.id,
+              'Bound credential revoked or version changed.',
+            );
+          }
+          const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[claim.node.type];
+          if (allowedTypes && !allowedTypes.includes(freshCred.type as CredentialType)) {
+            return deny(
+              'CREDENTIAL_TYPE_MISMATCH',
+              `Credential type ${freshCred.type} is incompatible with node type ${claim.node.type}.`,
+              approvalRow.id,
+              'Credential type mismatch.',
+            );
+          }
+        }
+
+        const parsedProposal = NormalizedActionProposalSchema.safeParse(
+          approvalRow.normalizedProposal,
+        );
+        if (!parsedProposal.success) {
+          return deny(
+            'APPROVAL_PROPOSAL_INVALID',
+            'Stored normalized approval proposal failed schema validation.',
+            approvalRow.id,
+            'Normalized proposal failed schema validation.',
+          );
+        }
+
+        const recomputedDigest = computeProposalDigest(parsedProposal.data);
+        const storedBuf = Buffer.from(approvalRow.proposalDigest, 'utf8');
+        const recomputedBuf = Buffer.from(recomputedDigest, 'utf8');
+        const digestsMatch =
+          storedBuf.length === recomputedBuf.length && timingSafeEqual(storedBuf, recomputedBuf);
+        if (!digestsMatch) {
+          return deny(
+            'APPROVAL_DIGEST_MISMATCH',
+            'Stored approval proposal digest does not match canonical normalized payload.',
+            approvalRow.id,
+            'Proposal digest integrity check failed.',
+          );
+        }
+
+        if (!verifyProposalMatchesNodeConfig(parsedProposal.data, claim.node)) {
+          return deny(
+            'APPROVAL_DIGEST_MISMATCH',
+            'Target node destination or operation differs from approved proposal.',
+            approvalRow.id,
+            'Target node config mismatch.',
+          );
+        }
+
+        if (
+          approvalRow.connectorKind !== connector.connectorKind ||
+          approvalRow.operation !== action
+        ) {
+          return deny(
+            'APPROVAL_OPERATION_MISMATCH',
+            'Connector kind or operation does not match approved proposal.',
+            approvalRow.id,
+            'Operation mismatch.',
+          );
+        }
+
+        // Verify current credential scope still permits the approved target destination.
+        if (freshCred) {
+          const metaParsed = CredentialMetadataSchema.safeParse(freshCred.metadata ?? {});
+          const meta = metaParsed.success ? metaParsed.data : {};
+          const prop = parsedProposal.data;
+          if (
+            prop.connectorKind === 'github' &&
+            meta.allowedRepos &&
+            meta.allowedRepos.length > 0
+          ) {
+            const full = `${prop.owner}/${prop.repo}`.toLowerCase();
+            if (!meta.allowedRepos.some((entry) => entry.toLowerCase() === full)) {
+              return deny(
+                'APPROVAL_INVALIDATED_CREDENTIAL_SCOPE_CHANGED',
+                `Credential scope no longer permits repository "${prop.owner}/${prop.repo}".`,
+                approvalRow.id,
+                'Credential allowedRepos scope changed post-approval.',
+              );
+            }
+          }
+          if (
+            prop.connectorKind === 'slack' &&
+            meta.allowedChannels &&
+            meta.allowedChannels.length > 0
+          ) {
+            const ch = prop.channel.toLowerCase();
+            if (!meta.allowedChannels.some((entry) => entry.toLowerCase() === ch)) {
+              return deny(
+                'APPROVAL_INVALIDATED_CREDENTIAL_SCOPE_CHANGED',
+                `Credential scope no longer permits Slack channel "${prop.channel}".`,
+                approvalRow.id,
+                'Credential allowedChannels scope changed post-approval.',
+              );
+            }
+          }
+          if (prop.connectorKind === 'http' && meta.allowedHosts && meta.allowedHosts.length > 0) {
+            const host = new URL(prop.url).hostname.toLowerCase();
+            if (!meta.allowedHosts.some((entry) => entry.toLowerCase() === host)) {
+              return deny(
+                'APPROVAL_INVALIDATED_CREDENTIAL_SCOPE_CHANGED',
+                `Credential scope no longer permits host "${host}".`,
+                approvalRow.id,
+                'Credential allowedHosts scope changed post-approval.',
+              );
+            }
+          }
+        }
+
+        if (approvalRow.consumedEffectKey !== null) {
+          const canRetrySameEffect =
+            approvalRow.consumedEffectKey === logicalEffectKey &&
+            existing !== null &&
+            existing.status === 'DEFINITELY_FAILED';
+          if (!canRetrySameEffect) {
+            return deny(
+              'APPROVAL_ALREADY_CONSUMED',
+              'Exact-action approval has already been consumed and cannot be reused.',
+            );
+          }
+        }
+
+        authorizedApproval = {
+          id: approvalRow.id,
+          decidedByUserId: approvalRow.decidedByUserId,
+          decidedAt: approvalRow.decidedAt,
+          proposalDigest: approvalRow.proposalDigest,
+          proposal: parsedProposal.data,
+        };
+      } else {
+        // Ungoverned fixture write checks.
+        if (transportMode === 'fixture' && !this.connectorPolicy.fixtureModeEnabled) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'FIXTURE_MODE_DISABLED',
+            'Connector fixture mode is disabled on this worker.',
+          );
+        }
+        if (credRef) {
+          if (!freshCred) {
+            throw new ExecutionError(
+              'PERMANENT',
+              'CREDENTIAL_NOT_FOUND',
+              `Credential "${credRef}" was not found in this workspace.`,
+            );
+          }
+          if (freshCred.revokedAt !== null) {
+            throw new ExecutionError(
+              'PERMANENT',
+              'CREDENTIAL_REVOKED',
+              `Credential "${freshCred.label}" has been revoked and cannot be used.`,
+            );
+          }
+          const allowedTypes = COMPATIBLE_CREDENTIAL_TYPES_BY_NODE[claim.node.type];
+          if (allowedTypes && !allowedTypes.includes(freshCred.type as CredentialType)) {
+            throw new ExecutionError(
+              'PERMANENT',
+              'CREDENTIAL_TYPE_MISMATCH',
+              `Credential type ${freshCred.type} is incompatible with node type ${claim.node.type}.`,
+            );
+          }
+        }
+      }
 
       if (existing) {
         if (existing.requestDigest !== requestDigest) {
@@ -649,6 +1396,12 @@ export class WorkflowNodeProcessor {
             sentAt: now,
             errorCode: null,
             errorMessage: null,
+            ...(authorizedApproval
+              ? {
+                  approvalId: authorizedApproval.id,
+                  approvalDigest: authorizedApproval.proposalDigest,
+                }
+              : {}),
           },
         });
         await appendExecutionEvents(tx, claim.workspaceId, claim.runId, [
@@ -661,11 +1414,64 @@ export class WorkflowNodeProcessor {
               connectorKind: connector.connectorKind,
               action,
               transportMode,
+              approvalId: authorizedApproval?.id ?? null,
               retry: true,
             },
           },
         ]);
-        return { kind: 'proceed' as const, effectId: updated.id };
+        if (authorizedApproval) {
+          await tx.auditEvent.create({
+            data: {
+              workspaceId: claim.workspaceId,
+              actorUserId: null,
+              action: 'effect.authorization_accepted',
+              resourceType: 'approval',
+              resourceId: authorizedApproval.id,
+              metadata: {
+                runId: claim.runId,
+                effectId: updated.id,
+                logicalEffectKey,
+                proposalDigest: authorizedApproval.proposalDigest,
+                transportMode,
+                retry: true,
+              },
+            },
+          });
+        }
+        const authorizationGrant: ConnectorAuthorizationGrant | undefined = authorizedApproval
+          ? mintConnectorAuthorizationGrant({
+              approvalId: authorizedApproval.id,
+              effectId: updated.id,
+              decidedByUserId: authorizedApproval.decidedByUserId,
+              decidedAt: authorizedApproval.decidedAt,
+              workspaceId: claim.workspaceId,
+              runId: claim.runId,
+              nodeId: claim.nodeId,
+              logicalEffectKey,
+              transportMode,
+              connectorKind: connector.connectorKind,
+              action,
+              proposal: authorizedApproval.proposal,
+              proposalDigest: authorizedApproval.proposalDigest,
+            })
+          : undefined;
+        return {
+          kind: 'proceed' as const,
+          effectId: updated.id,
+          transportMode,
+          approvalId: authorizedApproval?.id ?? null,
+          authorizationGrant,
+        };
+      }
+
+      if (authorizedApproval) {
+        await tx.approval.update({
+          where: { id: authorizedApproval.id },
+          data: {
+            consumedAt: now,
+            consumedEffectKey: logicalEffectKey,
+          },
+        });
       }
 
       const created = await tx.effect.create({
@@ -678,11 +1484,14 @@ export class WorkflowNodeProcessor {
           action,
           transportMode,
           requestDigest,
+          approvalId: authorizedApproval?.id ?? null,
+          approvalDigest: authorizedApproval?.proposalDigest ?? null,
           status: 'INTENT_RECORDED',
           sanitizedMeta: {
             nodeId: claim.nodeId,
-            credentialId: credential?.id ?? null,
-            credentialLabel: credential?.label ?? null,
+            credentialId: freshCred?.id ?? null,
+            credentialLabel: freshCred?.label ?? null,
+            approvalId: authorizedApproval?.id ?? null,
           } as Prisma.InputJsonValue,
         },
       });
@@ -702,6 +1511,7 @@ export class WorkflowNodeProcessor {
             connectorKind: connector.connectorKind,
             action,
             transportMode,
+            approvalId: authorizedApproval?.id ?? null,
           },
         },
         {
@@ -713,12 +1523,79 @@ export class WorkflowNodeProcessor {
             connectorKind: connector.connectorKind,
             action,
             transportMode,
+            approvalId: authorizedApproval?.id ?? null,
           },
         },
       ]);
 
-      return { kind: 'proceed' as const, effectId: created.id };
+      if (authorizedApproval) {
+        await tx.auditEvent.create({
+          data: {
+            workspaceId: claim.workspaceId,
+            actorUserId: null,
+            action: 'effect.authorization_accepted',
+            resourceType: 'approval',
+            resourceId: authorizedApproval.id,
+            metadata: {
+              runId: claim.runId,
+              effectId: created.id,
+              logicalEffectKey,
+              proposalDigest: authorizedApproval.proposalDigest,
+              transportMode,
+            },
+          },
+        });
+      }
+
+      await tx.auditEvent.create({
+        data: {
+          workspaceId: claim.workspaceId,
+          actorUserId: null,
+          action: 'effect.intent_created',
+          resourceType: 'effect',
+          resourceId: created.id,
+          metadata: {
+            runId: claim.runId,
+            nodeId: claim.nodeId,
+            approvalId: authorizedApproval?.id ?? null,
+            logicalEffectKey,
+            connectorKind: connector.connectorKind,
+            action,
+            transportMode,
+          },
+        },
+      });
+
+      const authorizationGrant: ConnectorAuthorizationGrant | undefined = authorizedApproval
+        ? mintConnectorAuthorizationGrant({
+            approvalId: authorizedApproval.id,
+            effectId: created.id,
+            decidedByUserId: authorizedApproval.decidedByUserId,
+            decidedAt: authorizedApproval.decidedAt,
+            workspaceId: claim.workspaceId,
+            runId: claim.runId,
+            nodeId: claim.nodeId,
+            logicalEffectKey,
+            transportMode,
+            connectorKind: connector.connectorKind,
+            action,
+            proposal: authorizedApproval.proposal,
+            proposalDigest: authorizedApproval.proposalDigest,
+          })
+        : undefined;
+
+      return {
+        kind: 'proceed' as const,
+        effectId: created.id,
+        transportMode,
+        approvalId: authorizedApproval?.id ?? null,
+        authorizationGrant,
+      };
     });
+
+    if (prep.kind === 'denied') {
+      throw new ExecutionError('PERMANENT', prep.code, prep.message);
+    }
 
     if (prep.kind === 'already_confirmed') {
       return {
@@ -731,6 +1608,36 @@ export class WorkflowNodeProcessor {
       await this.onAfterEffectInFlight(claim, prep.effectId);
     }
 
+    // Just-in-time credential decryption immediately before outbound transport submission.
+    let credential: ResolvedCredential | undefined;
+    try {
+      if (this.connectorQuota) {
+        await this.connectorQuota.consumeOrThrow(claim.workspaceId, connector.connectorKind);
+      }
+      credential = credRef ? await this.decryptCredentialForNode(claim, credRef) : undefined;
+      await this.prisma.auditEvent.create({
+        data: {
+          workspaceId: claim.workspaceId,
+          actorUserId: null,
+          action: 'effect.submitted',
+          resourceType: 'effect',
+          resourceId: prep.effectId,
+          metadata: {
+            runId: claim.runId,
+            nodeId: claim.nodeId,
+            approvalId: prep.approvalId,
+            logicalEffectKey,
+            connectorKind: connector.connectorKind,
+            action,
+            transportMode: prep.transportMode,
+          },
+        },
+      });
+    } catch (inner) {
+      const wrapped = { __effectId: prep.effectId, __inner: inner };
+      throw wrapped;
+    }
+
     // Phase 2: External side-effect call executes strictly OUTSIDE any DB transaction.
     let output;
     try {
@@ -740,10 +1647,11 @@ export class WorkflowNodeProcessor {
         nodeId: claim.nodeId,
         logicalEffectKey,
         credential,
-        transportMode,
+        transportMode: prep.transportMode,
         policy: { ...this.connectorPolicy, requestTimeoutMs: nodeTimeoutMs },
         signal: combinedSignal,
         refContext,
+        authorizationGrant: prep.authorizationGrant,
       });
     } catch (inner) {
       const wrapped = { __effectId: prep.effectId, __inner: inner };
@@ -944,7 +1852,7 @@ export class WorkflowNodeProcessor {
       });
 
       const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
-      if (run.status === 'QUEUED') {
+      if (run.status === 'QUEUED' || run.status === 'WAITING_APPROVAL') {
         await tx.workflowRun.update({
           where: { id: run.id },
           data: {
@@ -952,7 +1860,10 @@ export class WorkflowNodeProcessor {
             startedAt: run.startedAt ?? now,
           },
         });
-        events.push({ type: 'run.started', payload: { runId: run.id } });
+        events.push({
+          type: run.status === 'QUEUED' ? 'run.started' : 'run.resumed',
+          payload: { runId: run.id },
+        });
       }
 
       await tx.nodeAttempt.create({
@@ -1021,11 +1932,14 @@ export class WorkflowNodeProcessor {
         kind: 'claimed',
         snapshot: {
           workspaceId: payload.workspaceId,
+          workflowId: run.workflowId,
+          workflowVersionId: run.workflowVersionId,
           runId: run.id,
           nodeRunId: nodeRun.id,
           nodeId: nodeRun.nodeId,
           nodeType: nodeRun.nodeType,
           node: nodeDef,
+          workflowDefinition: definition,
           attemptNo: nextAttemptNo,
           dispatchGeneration: nodeRun.dispatchGeneration,
           fenceToken: nextFenceToken,
@@ -1099,7 +2013,14 @@ export class WorkflowNodeProcessor {
       const now = await getDbNow(tx);
       const run = await tx.workflowRun.findUnique({
         where: { id: input.runId },
-        select: { id: true, status: true, stopReason: true, errorCode: true, errorMessage: true },
+        select: {
+          id: true,
+          status: true,
+          stopReason: true,
+          errorCode: true,
+          errorMessage: true,
+          workflowVersion: { select: { definition: true } },
+        },
       });
       const nodeRun = await tx.nodeRun.findUnique({
         where: { id: input.nodeRunId },
@@ -1204,6 +2125,21 @@ export class WorkflowNodeProcessor {
                 errorCode: null,
                 errorMessage: null,
                 completedAt: now,
+              },
+            });
+            await tx.auditEvent.create({
+              data: {
+                workspaceId: input.workspaceId,
+                actorUserId: null,
+                action: 'effect.confirmed',
+                resourceType: 'effect',
+                resourceId: input.effectContext.effectId,
+                metadata: {
+                  runId: run.id,
+                  nodeId: nodeRun.nodeId,
+                  externalRef: input.effectContext.externalRef ?? null,
+                  duringCancellation: true,
+                },
               },
             });
             events.push(
@@ -1325,6 +2261,21 @@ export class WorkflowNodeProcessor {
                 data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
               });
             }
+            await tx.auditEvent.create({
+              data: {
+                workspaceId: input.workspaceId,
+                actorUserId: null,
+                action: 'effect.needs_review',
+                resourceType: 'effect',
+                resourceId: input.effectContext.effectId,
+                metadata: {
+                  runId: run.id,
+                  nodeId: nodeRun.nodeId,
+                  errorCode: cancelErr.code,
+                  duringCancellation: true,
+                },
+              },
+            });
             events.push(
               {
                 type: 'effect.needs_review',
@@ -1463,6 +2414,20 @@ export class WorkflowNodeProcessor {
               externalRef: input.effectContext.externalRef ?? null,
             },
           });
+          await tx.auditEvent.create({
+            data: {
+              workspaceId: input.workspaceId,
+              actorUserId: null,
+              action: 'effect.confirmed',
+              resourceType: 'effect',
+              resourceId: input.effectContext.effectId,
+              metadata: {
+                runId: run.id,
+                nodeId: nodeRun.nodeId,
+                externalRef: input.effectContext.externalRef ?? null,
+              },
+            },
+          });
         }
 
         await tx.nodeAttempt.updateMany({
@@ -1521,6 +2486,9 @@ export class WorkflowNodeProcessor {
           completedNodeId: nodeRun.nodeId,
           activePorts: input.result.activePorts,
           runStopActive: run.stopReason !== null,
+          approvalTargetByApprovalNode: buildApprovalTargetMap(
+            run.workflowVersion.definition as unknown as WorkflowDefinition,
+          ),
         });
 
         for (const edgeUpdate of resolution.edgeUpdates) {
@@ -1609,6 +2577,22 @@ export class WorkflowNodeProcessor {
             type: `run.${finalStatus.toLowerCase()}`,
             payload: { runId: run.id },
           });
+        } else {
+          const nextNonTerminal = evaluateWorkflowRunNonTerminalStatus({
+            currentRunStatus: run.status as WorkflowRunStatus,
+            stopReason: run.stopReason,
+            nodeStatuses: finalNodes.map((n) => n.status as NodeRunStatus),
+          });
+          if (nextNonTerminal === 'WAITING_APPROVAL') {
+            await tx.workflowRun.update({
+              where: { id: run.id },
+              data: { status: 'WAITING_APPROVAL' },
+            });
+            events.push({
+              type: 'run.waiting_approval',
+              payload: { runId: run.id },
+            });
+          }
         }
 
         await appendExecutionEvents(tx, input.workspaceId, run.id, events);
@@ -1700,6 +2684,47 @@ export class WorkflowNodeProcessor {
               data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
             });
           }
+
+          const cancelledPendingApprovals = await tx.approval.findMany({
+            where: { workspaceId: input.workspaceId, runId: run.id, status: 'PENDING' },
+            select: { id: true },
+          });
+          if (cancelledPendingApprovals.length > 0) {
+            await tx.approval.updateMany({
+              where: {
+                id: { in: cancelledPendingApprovals.map((a) => a.id) },
+                status: 'PENDING',
+              },
+              data: { status: 'CANCELLED' },
+            });
+            for (const a of cancelledPendingApprovals) {
+              events.push({
+                type: 'approval.cancelled',
+                payload: { approvalId: a.id, reason: 'EFFECT_NEEDS_REVIEW' },
+              });
+              await tx.auditEvent.create({
+                data: {
+                  workspaceId: input.workspaceId,
+                  actorUserId: null,
+                  action: 'approval.cancelled',
+                  resourceType: 'approval',
+                  resourceId: a.id,
+                  metadata: { runId: run.id, reason: 'EFFECT_NEEDS_REVIEW' },
+                },
+              });
+            }
+          }
+
+          await tx.auditEvent.create({
+            data: {
+              workspaceId: input.workspaceId,
+              actorUserId: null,
+              action: 'effect.needs_review',
+              resourceType: 'effect',
+              resourceId: input.effectContext.effectId,
+              metadata: { runId: run.id, nodeId: nodeRun.nodeId, errorCode: err.code },
+            },
+          });
 
           events.push(
             {
@@ -1843,6 +2868,36 @@ export class WorkflowNodeProcessor {
           where: { runId: run.id, nodeId: { in: toCancel } },
           data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
         });
+      }
+
+      const failedRunPendingApprovals = await tx.approval.findMany({
+        where: { workspaceId: input.workspaceId, runId: run.id, status: 'PENDING' },
+        select: { id: true },
+      });
+      if (failedRunPendingApprovals.length > 0) {
+        await tx.approval.updateMany({
+          where: {
+            id: { in: failedRunPendingApprovals.map((a) => a.id) },
+            status: 'PENDING',
+          },
+          data: { status: 'CANCELLED' },
+        });
+        for (const a of failedRunPendingApprovals) {
+          events.push({
+            type: 'approval.cancelled',
+            payload: { approvalId: a.id, reason: stopReason },
+          });
+          await tx.auditEvent.create({
+            data: {
+              workspaceId: input.workspaceId,
+              actorUserId: null,
+              action: 'approval.cancelled',
+              resourceType: 'approval',
+              resourceId: a.id,
+              metadata: { runId: run.id, reason: stopReason },
+            },
+          });
+        }
       }
 
       events.push({

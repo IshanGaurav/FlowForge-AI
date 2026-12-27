@@ -1119,6 +1119,7 @@ function WorkflowEditorInner({ workflowId }: WorkflowEditorWorkspaceProps) {
               <NodeInspector
                 workspaceId={activeWorkspace?.id ?? null}
                 node={selectedNode}
+                allNodes={nodes}
                 errors={validation?.errors ?? []}
                 readOnly={readOnly}
                 onUpdateNode={handleUpdateNode}

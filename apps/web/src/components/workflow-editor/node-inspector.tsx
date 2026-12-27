@@ -21,6 +21,7 @@ import { Label } from '@/components/ui/label';
 interface NodeInspectorProps {
   workspaceId?: string | null;
   node: FlowCanvasNode | null;
+  allNodes?: readonly FlowCanvasNode[];
   errors: readonly GraphValidationError[];
   readOnly: boolean;
   onUpdateNode: (
@@ -53,6 +54,7 @@ function coercePrimitive(kind: PrimitiveKind, raw: string): string | number | bo
 export function NodeInspector({
   workspaceId,
   node,
+  allNodes = [],
   errors,
   readOnly,
   onUpdateNode,
@@ -770,30 +772,106 @@ export function NodeInspector({
           </div>
         );
       }
-      case 'humanApproval':
+      case 'humanApproval': {
+        const actionCandidates = allNodes.filter((n) => {
+          if (n.id === node.id) return false;
+          if (n.data.nodeType === 'githubAction' || n.data.nodeType === 'slackNotify') return true;
+          if (n.data.nodeType === 'httpRequest') {
+            const method = String((n.data.config ?? {}).method ?? 'GET').toUpperCase();
+            return method !== 'GET' && method !== 'HEAD';
+          }
+          return false;
+        });
+        const sourceCandidates = allNodes.filter((n) => n.id !== node.id);
         return (
-          <div className="space-y-2.5">
-            <textarea
-              aria-label="Approval summary"
-              disabled={readOnly}
-              value={String(cfg.summary ?? '')}
-              onChange={(e) => setConfigField('summary', e.target.value)}
-              rows={3}
-              placeholder="Approval request summary..."
-              className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
-            />
-            <Input
-              aria-label="Expiry minutes"
-              disabled={readOnly}
-              type="number"
-              min={5}
-              max={10080}
-              value={String(cfg.expiryMinutes ?? 1440)}
-              onChange={(e) => setConfigField('expiryMinutes', Number(e.target.value) || 1440)}
-              className="h-8 text-xs font-mono-tech"
-            />
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="approval-summary">Approval Summary</Label>
+              <textarea
+                id="approval-summary"
+                aria-label="Approval summary"
+                disabled={readOnly}
+                value={String(cfg.summary ?? '')}
+                onChange={(e) => setConfigField('summary', e.target.value)}
+                rows={3}
+                placeholder="Describe what the reviewer must inspect before authorizing..."
+                className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="approval-target">Target Action Node (Required)</Label>
+              <select
+                id="approval-target"
+                aria-label="Target action node"
+                disabled={readOnly}
+                value={String(cfg.targetActionNodeId ?? '')}
+                onChange={(e) => setConfigField('targetActionNodeId', e.target.value)}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="">Select mutation node...</option>
+                {actionCandidates.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.data.label || n.id} ({n.data.nodeType})
+                  </option>
+                ))}
+              </select>
+              {actionCandidates.length === 0 && (
+                <p className="text-[10px] text-[#fde68a]">
+                  Add a downstream githubAction, slackNotify, or write httpRequest node to bind.
+                </p>
+              )}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="approval-source">Proposal Source Node (Optional)</Label>
+              <select
+                id="approval-source"
+                aria-label="Proposal source node"
+                disabled={readOnly}
+                value={String(cfg.proposalSourceNodeId ?? '')}
+                onChange={(e) => setConfigField('proposalSourceNodeId', e.target.value)}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="">Auto-detect upstream AI/node</option>
+                {sourceCandidates.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.data.label || n.id} ({n.data.nodeType})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <Label htmlFor="approval-expiry">Expiry (min)</Label>
+                <Input
+                  id="approval-expiry"
+                  aria-label="Expiry minutes"
+                  disabled={readOnly}
+                  type="number"
+                  min={5}
+                  max={10080}
+                  value={String(cfg.expiryMinutes ?? 1440)}
+                  onChange={(e) => setConfigField('expiryMinutes', Number(e.target.value) || 1440)}
+                  className="h-8 text-xs font-mono-tech"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="approval-reject">On Reject</Label>
+                <select
+                  id="approval-reject"
+                  aria-label="Rejection behavior"
+                  disabled={readOnly}
+                  value={String(cfg.rejectionBehavior ?? 'fail_run')}
+                  onChange={(e) => setConfigField('rejectionBehavior', e.target.value)}
+                  className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+                >
+                  <option value="fail_run">Fail run</option>
+                  <option value="skip_target">Skip target branch</option>
+                </select>
+              </div>
+            </div>
           </div>
         );
+      }
     }
   };
 

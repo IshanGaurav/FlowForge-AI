@@ -212,3 +212,56 @@ sequenceDiagram
 - **Signed Webhooks & Durable UTC Schedules ([ADR-011](decisions/ADR-011-webhooks-and-durable-scheduled-triggers.md)):**
   - `POST /api/v1/webhooks/github/:connectionId` enforces raw-body 256 KiB cap, fail-closed Valkey quota, HMAC-SHA256 `timingSafeEqual`, delivery deduplication + `409` payload-digest conflict detection, and multi-trigger atomic fan-out via shared `createWorkflowRunInTx`.
   - `ScheduleTriggerService` uses `cron-parser@5.10.7` (max 100 chars, ASCII 5-field UTC, fixed UTC, bounded `maxCatchUp` + `skipped_count`), `FOR UPDATE SKIP LOCKED`, and unique occurrence keys.
+
+## 9. Human-in-the-Loop Approvals, Governance & Audit Trails (Phase 8)
+
+- **Exact-Action Approval Model ([ADR-015](decisions/ADR-015-exact-action-approval-authorization.md)):**
+  - `approvals` table binds `workspaceId`, `runId`, `workflowVersionId`, `approvalNodeRunId`, `targetActionNodeRunId`, `connectorKind`, `operation`, `destination`, `credentialId`, `credentialVersion`, `credentialKeyVersion`, `transportMode`, frozen `normalizedProposal`, and canonical SHA-256 `proposalDigest`.
+  - Pre-approval resolution freezes templates, sorts labels/headers, neutralizes Slack mentions, and rejects proposals containing secrets or auth headers (`PROPOSAL_CONTAINS_SENSITIVE_DATA`).
+- **Durable Pause/Resume & Expiry ([ADR-016](decisions/ADR-016-durable-approval-pause-resume-and-expiry.md)):**
+  - `humanApproval` persists `PENDING`, sets `NodeRun -> WAITING_APPROVAL`, and immediately releases `leaseOwner` / `leaseUntil`.
+  - `WorkflowRun` enters `WAITING_APPROVAL` only when zero `READY`/`RUNNING`/`RETRY_WAIT` siblings remain.
+  - Decisions lock `workspaces FOR SHARE` → re-verify `OWNER`/`APPROVER` membership → lock `workflow_runs FOR UPDATE`.
+  - `RecoveryReconciler.reapExpiredApprovals` expires overdue approvals via authoritative PostgreSQL `NOW()`.
+- **13-Point Boundary Authorization & Safe Rerun ([ADR-017](decisions/ADR-017-approval-consumption-and-effect-safety.md), [ADR-018](decisions/ADR-018-safe-rerun-reconciliation-and-audit-trails.md)):**
+  - Enforced atomically inside the worker Phase 1 effect transaction AND independently at each mutating connector boundary.
+  - One-action consumption binding (`consumed_effect_key`) prevents reuse across actions or runs; reruns always require fresh exact-action approvals.
+  - Append-only `audit_events` captures governance lifecycle events, queried via `OWNER`-only `GET /api/v1/workspaces/:wid/audit-events`.
+
+```mermaid
+erDiagram
+    WORKFLOW_RUNS ||--o{ APPROVALS : "pauses for"
+    NODE_RUNS ||--o{ APPROVALS : "approval_node / target_node"
+    CREDENTIALS ||--o{ APPROVALS : "version-bound"
+    APPROVALS ||--o{ EFFECTS : "authorizes (digest)"
+    WORKSPACES ||--o{ AUDIT_EVENTS : "records"
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> APPROVED : OWNER/APPROVER approve + exact digest
+    PENDING --> REJECTED : OWNER/APPROVER reject
+    PENDING --> EXPIRED : DB NOW() >= expires_at
+    PENDING --> CANCELLED : run cancelled / failed
+    PENDING --> INVALIDATED : credential revoked/rotated
+    APPROVED --> INVALIDATED : digest/credential mismatch at dispatch
+```
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant DB as PostgreSQL
+    participant UI as Approval Inbox (/approvals)
+    participant API as ApprovalsService
+    participant C as Connector (Fixture/Live Gate)
+
+    W->>DB: TX: Insert PENDING Approval + release lease (WAITING_APPROVAL)
+    UI->>API: GET /approvals (exact payload + SHA-256 digest)
+    UI->>API: POST /approvals/:aid/decision (APPROVE + digest + CSRF)
+    API->>DB: TX (FOR SHARE ws -> FOR UPDATE run): APPROVED + Outbox
+    W->>DB: TX (13-point check): bind consumedEffectKey + Effect IN_FLIGHT
+    W->>C: Execute frozen approvedProposal (no template re-eval)
+    C-->>W: Result
+    W->>DB: TX: Effect CONFIRMED + AuditEvent + NodeRun SUCCEEDED
+```

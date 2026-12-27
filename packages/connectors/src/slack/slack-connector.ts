@@ -1,4 +1,5 @@
 import { ExecutionError, interpolateSafeTemplate } from '@flowforge/engine';
+import { verifyConnectorAuthorizationGrant } from '../authorization-grant';
 import { executeSsrfProtectedRequest } from '../http/ssrf-policy';
 import type { ConnectorDescriptor, FixtureProviderClient, ReconciliationResult } from '../types';
 
@@ -17,6 +18,7 @@ export function neutralizeSlackMentions(text: string): string {
 
 export function createSlackNotifyConnector(
   fixtureProvider: FixtureProviderClient,
+  liveTransport: typeof executeSsrfProtectedRequest = executeSsrfProtectedRequest,
 ): ConnectorDescriptor {
   return {
     nodeType: 'slackNotify',
@@ -25,8 +27,27 @@ export function createSlackNotifyConnector(
     isSideEffecting: () => true,
     getActionName: () => 'slack:notify',
     async execute(config, ctx) {
-      const channel = String(config.channel ?? '').trim();
-      const rawTemplate = String(config.messageTemplate ?? '').trim();
+      const approved =
+        ctx.transportMode !== 'fixture' || ctx.authorizationGrant !== undefined
+          ? verifyConnectorAuthorizationGrant(ctx.authorizationGrant, {
+              workspaceId: ctx.workspaceId,
+              runId: ctx.runId,
+              nodeId: ctx.nodeId,
+              logicalEffectKey: ctx.logicalEffectKey,
+              transportMode: ctx.transportMode,
+              connectorKind: 'slack',
+              action: 'slack:notify',
+            })
+          : undefined;
+      if (approved && approved.connectorKind !== 'slack') {
+        throw new ExecutionError(
+          'PERMANENT',
+          'APPROVAL_CONNECTOR_MISMATCH',
+          `Approved proposal connector "${approved.connectorKind}" does not match slackNotify.`,
+        );
+      }
+      const channel = approved ? approved.channel : String(config.channel ?? '').trim();
+      const rawTemplate = approved ? approved.text : String(config.messageTemplate ?? '').trim();
       if (!channel || !rawTemplate) {
         throw new ExecutionError(
           'PERMANENT',
@@ -54,17 +75,34 @@ export function createSlackNotifyConnector(
         }
       }
 
-      if (ctx.transportMode !== 'fixture' && !ctx.policy.allowLiveWrites) {
+      if (ctx.transportMode !== 'fixture') {
+        if (!ctx.policy.allowLiveWrites) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            'Real Slack notifications remain disabled by server policy (CONNECTOR_LIVE_WRITES_ENABLED=false).',
+          );
+        }
+        if (!approved) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            'Real Slack notifications require an exact-action human approval binding.',
+          );
+        }
+      }
+
+      if (approved && approved.transportMode !== ctx.transportMode) {
         throw new ExecutionError(
           'PERMANENT',
-          'LIVE_WRITE_APPROVAL_REQUIRED',
-          'Real Slack notifications remain gated until Phase 8 exact-action human approval is enabled.',
+          'APPROVAL_TRANSPORT_MISMATCH',
+          'Approved proposal transportMode does not match active credential transport.',
         );
       }
 
-      const renderedText = neutralizeSlackMentions(
-        interpolateSafeTemplate(rawTemplate, ctx.refContext, 2000),
-      );
+      const renderedText = approved
+        ? neutralizeSlackMentions(approved.text)
+        : neutralizeSlackMentions(interpolateSafeTemplate(rawTemplate, ctx.refContext, 2000));
 
       if (ctx.transportMode === 'fixture') {
         if (!ctx.policy.fixtureModeEnabled) {
@@ -83,7 +121,7 @@ export function createSlackNotifyConnector(
 
       if (ctx.credential.type === 'SLACK_BOT_TOKEN') {
         const botToken = String(ctx.credential.secret.botToken ?? '');
-        const res = await executeSsrfProtectedRequest({
+        const res = await liveTransport({
           method: 'POST',
           url: 'https://slack.com/api/chat.postMessage',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -133,7 +171,7 @@ export function createSlackNotifyConnector(
 
       if (ctx.credential.type === 'SLACK_WEBHOOK') {
         const webhookUrl = String(ctx.credential.secret.webhookUrl ?? '');
-        const res = await executeSsrfProtectedRequest({
+        const res = await liveTransport({
           method: 'POST',
           url: webhookUrl,
           headers: { 'Content-Type': 'application/json; charset=utf-8' },

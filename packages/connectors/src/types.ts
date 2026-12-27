@@ -5,6 +5,7 @@ import type {
   WorkspaceId,
 } from '@flowforge/contracts';
 import type { DataReferenceContext } from '@flowforge/engine';
+import type { ConnectorAuthorizationGrant } from './authorization-grant';
 
 export type ConnectorTransportMode = 'live' | 'fixture';
 
@@ -68,6 +69,12 @@ export interface ConnectorExecutionContext {
   readonly policy: ConnectorPolicy;
   readonly signal: AbortSignal;
   readonly refContext: DataReferenceContext;
+  /**
+   * Non-forgeable, single-use authorization grant minted strictly after a persisted
+   * database approval record passes transactional verification and is bound to an
+   * `Effect` intent. REQUIRED for all live external mutations.
+   */
+  readonly authorizationGrant?: ConnectorAuthorizationGrant;
 }
 
 export interface ConnectorExecutionOutput {

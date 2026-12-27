@@ -295,16 +295,22 @@ describe('Execution API, Idempotency, RBAC, DB Constraints & Rerun (integration)
       .send({ input: {} })
       .expect(422);
 
-    // Non-executable node type (`humanApproval`, pending Phase 8) -> 422
-    const nonExecWf = await createAndPublishWorkflow(owner, 'Approval WF', NON_EXECUTABLE_DEF);
-    const nonExecRes = await request(app.getHttpServer())
-      .post(`/api/v1/workspaces/${owner.workspaceId}/workflows/${nonExecWf.workflowId}/runs`)
+    // Unbound humanApproval node fails strict Phase 8 validation at publish -> 422
+    const unboundWfRes = await request(app.getHttpServer())
+      .post(`/api/v1/workspaces/${owner.workspaceId}/workflows`)
       .set('Origin', TRUSTED_ORIGIN)
       .set('Cookie', owner.cookie)
       .set('X-CSRF-Token', owner.csrfToken)
-      .send({ input: {} })
+      .send({ name: 'Approval WF', draftDefinition: NON_EXECUTABLE_DEF })
+      .expect(201);
+    const unboundPubRes = await request(app.getHttpServer())
+      .post(`/api/v1/workspaces/${owner.workspaceId}/workflows/${unboundWfRes.body.id}/publish`)
+      .set('Origin', TRUSTED_ORIGIN)
+      .set('Cookie', owner.cookie)
+      .set('X-CSRF-Token', owner.csrfToken)
+      .send({ expectedDraftRevision: 1 })
       .expect(422);
-    expect(JSON.stringify(nonExecRes.body)).toContain('humanApproval');
+    expect(JSON.stringify(unboundPubRes.body)).toContain('targetActionNodeId');
 
     // Archived workflow -> 409
     const execWf = await createAndPublishWorkflow(owner, 'To Archive', EXECUTABLE_LINEAR_DEF);

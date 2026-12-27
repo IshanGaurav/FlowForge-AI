@@ -52,6 +52,7 @@ import {
 import {
   computeWorkflowDigest,
   evaluateWorkflowRunFinalStatus,
+  findHumanApprovalNodesTargetingAction,
   initializeRunGraph,
   planCooperativeCancellation,
   validateWorkflowGraph,
@@ -345,15 +346,18 @@ export class RunsService {
             details: [{ field: 'credentialRef', issue: 'FIXTURE_MODE_DISABLED' }],
           });
         }
-        if (sideEffecting && !credential.isFixture && !this.config.connectorLiveWritesEnabled) {
-          throw new UnprocessableEntityException({
-            message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) would perform a live external write, which is gated until Phase 8 approval workflows.`,
-            details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
-          });
+        if (sideEffecting && !credential.isFixture) {
+          const boundApprovals = findHumanApprovalNodesTargetingAction(parsedDef.data, node.id);
+          if (!this.config.connectorLiveWritesEnabled || boundApprovals.length === 0) {
+            throw new UnprocessableEntityException({
+              message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) requires both server live-write enablement and an explicit upstream humanApproval node.`,
+              details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
+            });
+          }
         }
       } else if (sideEffecting && !this.config.connectorLiveWritesEnabled) {
         throw new UnprocessableEntityException({
-          message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) requires a fixture credential or Phase 8 approval policy before executing side effects.`,
+          message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) requires a fixture credential or approved live-write policy before executing side effects.`,
           details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
         });
       }
@@ -754,6 +758,17 @@ export class RunsService {
         });
       }
 
+      const pendingApprovals = await tx.approval.findMany({
+        where: { workspaceId, runId, status: 'PENDING' },
+        select: { id: true },
+      });
+      if (pendingApprovals.length > 0) {
+        await tx.approval.updateMany({
+          where: { id: { in: pendingApprovals.map((a) => a.id) }, status: 'PENDING' },
+          data: { status: 'CANCELLED' },
+        });
+      }
+
       const refreshedNodes = await tx.nodeRun.findMany({
         where: { runId },
         select: { status: true },
@@ -791,6 +806,20 @@ export class RunsService {
       ];
       if (nextStatus === 'CANCELLED') {
         events.push({ type: 'run.cancelled', payload: { reason: 'USER_CANCELLED' } });
+      }
+      for (const pa of pendingApprovals) {
+        events.push({
+          type: 'approval.cancelled',
+          payload: { approvalId: pa.id, reason: 'USER_CANCELLED' },
+        });
+        await this.auditService.record(tx, {
+          workspaceId,
+          actorUserId,
+          action: 'approval.cancelled',
+          resourceType: 'approval',
+          resourceId: pa.id,
+          metadata: { runId, reason: 'USER_CANCELLED' },
+        });
       }
 
       await appendExecutionEvents(tx, workspaceId, runId, events);
@@ -876,6 +905,10 @@ export class RunsService {
         },
         agentSteps: {
           orderBy: [{ nodeRunId: 'asc' }, { stepIndex: 'asc' }],
+        },
+        approvals: {
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          include: { decidedBy: { select: { email: true } } },
         },
       },
     });
@@ -976,6 +1009,49 @@ export class RunsService {
       edgeRuns,
       effects: row.effects.map(toEffectSummary),
       agentSteps,
+      approvals: row.approvals.map((a) => ({
+        id: a.id,
+        workspaceId: a.workspaceId,
+        runId: a.runId,
+        workflowId: a.workflowId,
+        workflowVersionId: a.workflowVersionId,
+        approvalNodeRunId: a.approvalNodeRunId,
+        approvalNodeId: a.approvalNodeId,
+        targetActionNodeRunId: a.targetActionNodeRunId,
+        targetActionNodeId: a.targetActionNodeId,
+        connectorKind: a.connectorKind,
+        operation: a.operation,
+        destination: a.destination,
+        credentialId: a.credentialId,
+        credentialVersion: a.credentialVersion,
+        credentialKeyVersion: a.credentialKeyVersion,
+        transportMode: a.transportMode === 'live' ? 'live' : 'fixture',
+        summary: a.summary,
+        rejectionBehavior: a.rejectionBehavior === 'skip_target' ? 'skip_target' : 'fail_run',
+        sourceProvider: a.sourceProvider,
+        sourceModel: a.sourceModel,
+        sourceIsMock: a.sourceIsMock,
+        normalizedProposal:
+          a.normalizedProposal !== null &&
+          typeof a.normalizedProposal === 'object' &&
+          !Array.isArray(a.normalizedProposal)
+            ? (a.normalizedProposal as Record<string, unknown>)
+            : {},
+        proposalDigest: a.proposalDigest,
+        status: a.status,
+        expiresAt: a.expiresAt.toISOString(),
+        decidedByUserId: a.decidedByUserId,
+        decidedByEmail: a.decidedBy?.email ?? null,
+        decidedAt: a.decidedAt ? a.decidedAt.toISOString() : null,
+        decision: a.decision === 'APPROVE' || a.decision === 'REJECT' ? a.decision : null,
+        decisionReason: a.decisionReason,
+        invalidatedAt: a.invalidatedAt ? a.invalidatedAt.toISOString() : null,
+        invalidationReason: a.invalidationReason,
+        consumedAt: a.consumedAt ? a.consumedAt.toISOString() : null,
+        consumedEffectKey: a.consumedEffectKey,
+        createdAt: a.createdAt.toISOString(),
+        updatedAt: a.updatedAt.toISOString(),
+      })),
     };
   }
 

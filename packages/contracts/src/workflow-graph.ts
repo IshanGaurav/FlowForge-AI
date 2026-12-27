@@ -23,7 +23,7 @@ export type NodeExecutionPolicy =
   | 'live_read_connector'
   | 'fixture_write_connector'
   | 'ai_agent'
-  | 'pending_phase8';
+  | 'human_approval';
 
 /**
  * Node registry metadata aligned with Phase 1 Section 5 & Phase 6/7 policies.
@@ -33,7 +33,7 @@ export type NodeExecutionPolicy =
  * - Write connectors (`githubAction`, `slackNotify`, `httpRequest` write) require the durable external
  *   effect ledger; fixture writes run in fixture mode while live writes remain gated until Phase 8.
  * - `aiAgent` (Phase 7) executes via bounded durable agent loop with atomic quotas and read-only MCP tools.
- * - `humanApproval` (Phase 8) remains non-executable.
+ * - `humanApproval` (Phase 8) pauses durably with exact-action proposal digest binding until an authorized decision.
  */
 export interface NodeRegistryEntry {
   readonly type: NodeType;
@@ -293,12 +293,15 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
-    executionPolicy: 'pending_phase8',
+    executableInCurrentPhase: true,
+    executionPolicy: 'human_approval',
     configSchema: z
       .object({
         summary: z.string().min(1).max(500),
+        targetActionNodeId: NodeIdSchema.optional(),
+        proposalSourceNodeId: NodeIdSchema.optional(),
         expiryMinutes: z.number().int().min(5).max(10080).default(1440),
+        rejectionBehavior: z.enum(['fail_run', 'skip_target']).default('fail_run'),
         ...BaseNodeConfigCommon,
       })
       .strict(),
@@ -376,6 +379,7 @@ export const EXECUTABLE_NODE_TYPES: readonly NodeType[] = [
   'httpRequest',
   'slackNotify',
   'aiAgent',
+  'humanApproval',
   'output',
 ];
 

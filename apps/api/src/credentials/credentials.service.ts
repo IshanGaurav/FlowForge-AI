@@ -245,7 +245,10 @@ export class CredentialsService {
 
         const data: Prisma.CredentialUpdateInput = {};
         if (input.label !== undefined) data.label = input.label;
-        if (input.metadata !== undefined) data.metadata = input.metadata as Prisma.InputJsonValue;
+        if (input.metadata !== undefined) {
+          data.metadata = input.metadata as Prisma.InputJsonValue;
+          data.secretVersion = { increment: 1 };
+        }
 
         let rotated = false;
         let reEncrypted = false;
@@ -271,6 +274,7 @@ export class CredentialsService {
           data.nonce = new Uint8Array(env.nonce);
           data.authTag = new Uint8Array(env.authTag);
           data.keyVersion = env.keyVersion;
+          data.secretVersion = { increment: 1 };
           rotated = true;
         } else if (input.reEncryptWithActiveKey) {
           const env = cipher!.rotateEnvelope(

@@ -1,4 +1,5 @@
 import { ExecutionError } from '@flowforge/engine';
+import { verifyConnectorAuthorizationGrant } from '../authorization-grant';
 import {
   SsrfPolicyError,
   executeSsrfProtectedRequest,
@@ -13,6 +14,7 @@ function isWriteMethod(method: string): boolean {
 
 export function createHttpRequestConnector(
   fixtureProvider: FixtureProviderClient,
+  liveTransport: typeof executeSsrfProtectedRequest = executeSsrfProtectedRequest,
 ): ConnectorDescriptor {
   return {
     nodeType: 'httpRequest',
@@ -21,9 +23,30 @@ export function createHttpRequestConnector(
     isSideEffecting: (cfg) => isWriteMethod(String(cfg.method ?? 'GET').toUpperCase()),
     getActionName: (cfg) => `http:${String(cfg.method ?? 'GET').toUpperCase()}`,
     async execute(config, ctx) {
-      const method = String(config.method ?? 'GET').toUpperCase() as
+      const configuredMethod = String(config.method ?? 'GET').toUpperCase();
+      const writeMethod = isWriteMethod(configuredMethod);
+      const approved =
+        (writeMethod && ctx.transportMode !== 'fixture') || ctx.authorizationGrant !== undefined
+          ? verifyConnectorAuthorizationGrant(ctx.authorizationGrant, {
+              workspaceId: ctx.workspaceId,
+              runId: ctx.runId,
+              nodeId: ctx.nodeId,
+              logicalEffectKey: ctx.logicalEffectKey,
+              transportMode: ctx.transportMode,
+              connectorKind: 'http',
+              action: `http:${configuredMethod}`,
+            })
+          : undefined;
+      if (approved && approved.connectorKind !== 'http') {
+        throw new ExecutionError(
+          'PERMANENT',
+          'APPROVAL_CONNECTOR_MISMATCH',
+          `Approved proposal connector "${approved.connectorKind}" does not match httpRequest.`,
+        );
+      }
+      const method = (approved ? approved.method : String(config.method ?? 'GET').toUpperCase()) as
         'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-      const url = String(config.url ?? '').trim();
+      const url = approved ? approved.url : String(config.url ?? '').trim();
       const followRedirects = Boolean(config.followRedirects ?? false);
 
       let parsedUrl: URL;
@@ -33,11 +56,28 @@ export function createHttpRequestConnector(
         throw new ExecutionError('PERMANENT', 'INVALID_URL', 'HTTP connector URL is invalid.');
       }
 
-      if (isWriteMethod(method) && ctx.transportMode !== 'fixture' && !ctx.policy.allowLiveWrites) {
+      if (isWriteMethod(method) && ctx.transportMode !== 'fixture') {
+        if (!ctx.policy.allowLiveWrites) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            `Live HTTP ${method} requests remain disabled by server policy (CONNECTOR_LIVE_WRITES_ENABLED=false).`,
+          );
+        }
+        if (!approved) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            `Live HTTP ${method} requests require an exact-action human approval binding.`,
+          );
+        }
+      }
+
+      if (approved && approved.transportMode !== ctx.transportMode) {
         throw new ExecutionError(
           'PERMANENT',
-          'LIVE_WRITE_APPROVAL_REQUIRED',
-          `Live HTTP ${method} requests remain gated until Phase 8 exact-action human approval is enabled.`,
+          'APPROVAL_TRANSPORT_MISMATCH',
+          'Approved proposal transportMode does not match active credential transport.',
         );
       }
 
@@ -55,7 +95,12 @@ export function createHttpRequestConnector(
         }
       }
 
-      const safeHeaders = sanitizeUserHeaders(config.headers as Record<string, string> | undefined);
+      const safeHeaders = approved
+        ? sanitizeUserHeaders(approved.headers)
+        : sanitizeUserHeaders(config.headers as Record<string, string> | undefined);
+      const effectiveBody = approved
+        ? (approved.body ?? undefined)
+        : (config.body as Record<string, unknown> | undefined);
 
       if (ctx.transportMode === 'fixture') {
         if (!ctx.policy.fixtureModeEnabled) {
@@ -70,7 +115,7 @@ export function createHttpRequestConnector(
           method,
           url,
           headers: safeHeaders,
-          body: config.body as Record<string, unknown> | undefined,
+          body: effectiveBody,
         });
         return {
           externalRef: fixtureRes.externalRef,
@@ -89,14 +134,14 @@ export function createHttpRequestConnector(
       }
 
       try {
-        const res = await executeSsrfProtectedRequest({
+        const res = await liveTransport({
           method,
           url,
           headers: safeHeaders,
           authHeaders,
           body:
-            isWriteMethod(method) && config.body !== undefined
-              ? JSON.stringify(config.body)
+            isWriteMethod(method) && effectiveBody !== undefined
+              ? JSON.stringify(effectiveBody)
               : undefined,
           signal: ctx.signal,
           policy: {

@@ -1,5 +1,6 @@
 import { createSign } from 'node:crypto';
 import { ExecutionError, interpolateSafeTemplate } from '@flowforge/engine';
+import { verifyConnectorAuthorizationGrant } from '../authorization-grant';
 import { executeSsrfProtectedRequest } from '../http/ssrf-policy';
 import type {
   ConnectorDescriptor,
@@ -407,6 +408,7 @@ export function createGitHubReadConnector(
 
 export function createGitHubActionConnector(
   fixtureProvider: FixtureProviderClient,
+  liveTransport: typeof executeSsrfProtectedRequest = executeSsrfProtectedRequest,
 ): ConnectorDescriptor {
   return {
     nodeType: 'githubAction',
@@ -415,10 +417,38 @@ export function createGitHubActionConnector(
     isSideEffecting: () => true,
     getActionName: (cfg) => `github:${String(cfg.operation ?? 'addComment')}`,
     async execute(config, ctx) {
-      const owner = String(config.owner ?? '').trim();
-      const repo = String(config.repo ?? '').trim();
-      const operation = String(config.operation ?? 'addComment') as 'addComment' | 'addLabels';
-      const issueNumber = typeof config.issueNumber === 'number' ? config.issueNumber : 1;
+      const expectedAction = `github:${String(config.operation ?? 'addComment')}`;
+      const approved =
+        ctx.transportMode !== 'fixture' || ctx.authorizationGrant !== undefined
+          ? verifyConnectorAuthorizationGrant(ctx.authorizationGrant, {
+              workspaceId: ctx.workspaceId,
+              runId: ctx.runId,
+              nodeId: ctx.nodeId,
+              logicalEffectKey: ctx.logicalEffectKey,
+              transportMode: ctx.transportMode,
+              connectorKind: 'github',
+              action: expectedAction,
+            })
+          : undefined;
+      if (approved && approved.connectorKind !== 'github') {
+        throw new ExecutionError(
+          'PERMANENT',
+          'APPROVAL_CONNECTOR_MISMATCH',
+          `Approved proposal connector "${approved.connectorKind}" does not match githubAction.`,
+        );
+      }
+      const owner = approved ? approved.owner : String(config.owner ?? '').trim();
+      const repo = approved ? approved.repo : String(config.repo ?? '').trim();
+      const operation = approved
+        ? approved.operation === 'github:addLabels'
+          ? 'addLabels'
+          : 'addComment'
+        : (String(config.operation ?? 'addComment') as 'addComment' | 'addLabels');
+      const issueNumber = approved
+        ? approved.issueNumber
+        : typeof config.issueNumber === 'number'
+          ? config.issueNumber
+          : 1;
 
       assertValidSegment(owner, 'owner');
       assertValidSegment(repo, 'repo');
@@ -431,21 +461,46 @@ export function createGitHubActionConnector(
       }
       assertRepoAllowed(owner, repo, ctx.credential);
 
-      if (ctx.transportMode !== 'fixture' && !ctx.policy.allowLiveWrites) {
+      if (ctx.transportMode !== 'fixture') {
+        if (!ctx.policy.allowLiveWrites) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            'Real external GitHub writes remain disabled by server policy (CONNECTOR_LIVE_WRITES_ENABLED=false).',
+          );
+        }
+        if (!approved) {
+          throw new ExecutionError(
+            'PERMANENT',
+            'LIVE_WRITE_APPROVAL_REQUIRED',
+            'Real external GitHub writes require an exact-action human approval binding.',
+          );
+        }
+      }
+
+      if (approved && approved.transportMode !== ctx.transportMode) {
         throw new ExecutionError(
           'PERMANENT',
-          'LIVE_WRITE_APPROVAL_REQUIRED',
-          'Real external GitHub writes remain gated until Phase 8 exact-action human approval is enabled.',
+          'APPROVAL_TRANSPORT_MISMATCH',
+          'Approved proposal transportMode does not match active credential transport.',
         );
       }
 
+      // Use frozen approved payload verbatim when governed; never re-evaluate templates post-approval.
       const commentBody =
         operation === 'addComment'
-          ? `${interpolateSafeTemplate(String(config.commentBody ?? ''), ctx.refContext, 3800)}\n\n${buildGitHubEffectMarker(ctx.logicalEffectKey)}`
+          ? `${
+              approved && approved.operation === 'github:addComment'
+                ? approved.commentBody
+                : interpolateSafeTemplate(String(config.commentBody ?? ''), ctx.refContext, 3800)
+            }\n\n${buildGitHubEffectMarker(ctx.logicalEffectKey)}`
           : undefined;
-      const labels = Array.isArray(config.labels)
-        ? config.labels.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
-        : [];
+      const labels =
+        approved && approved.operation === 'github:addLabels'
+          ? [...approved.labels]
+          : Array.isArray(config.labels)
+            ? config.labels.filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+            : [];
 
       if (operation === 'addComment' && !commentBody?.trim()) {
         throw new ExecutionError(
@@ -492,7 +547,7 @@ export function createGitHubActionConnector(
           : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/labels`;
       const payload = operation === 'addComment' ? { body: commentBody } : { labels };
 
-      const res = await executeSsrfProtectedRequest({
+      const res = await liveTransport({
         method: 'POST',
         url: `${GITHUB_API_BASE}${path}`,
         headers: {

@@ -410,4 +410,78 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
       ],
     },
   },
+  {
+    id: 'governed-ai-github-issue-triage',
+    name: 'Governed AI GitHub Issue Triage (Approval-Gated)',
+    description:
+      'Signed GitHub fixture webhook -> bounded AI triage agent (read-only MCP tools) -> exact-action Human Approval gate -> authorized GitHub fixture comment -> audit trail -> output.',
+    category: 'agentic-ai',
+    fixtureOnlyNotice:
+      'Uses deterministic MOCK AI + read-only MCP fixture tools + fixture GitHub connector (INR 0). Exact-action approval is cryptographically bound to the resolved comment payload and destination before execution.',
+    requiredCredentialTypes: ['GITHUB_WEBHOOK_SECRET', 'GITHUB_TOKEN'],
+    definition: {
+      schemaVersion: 1,
+      nodes: [
+        {
+          id: 'gh_webhook',
+          type: 'webhookTrigger',
+          label: 'GitHub Issue Webhook',
+          config: { source: 'github', event: 'issues', actions: ['opened'] },
+        },
+        {
+          id: 'triage_agent',
+          type: 'aiAgent',
+          label: 'AI Triage Agent (Mock)',
+          config: {
+            provider: 'mock',
+            model: 'flowforge-mock-triage-v1',
+            instructions:
+              'Classify the incoming issue using read-only MCP tools and draft a concise proposed comment for human review.',
+            maxSteps: 4,
+            maxToolCalls: 2,
+            maxTokens: 4000,
+            outputSchema: 'issue_triage',
+            mcpServer: 'flowforge-ops',
+            allowedTools: ['search_issues', 'get_issue'],
+          },
+        },
+        {
+          id: 'approve_comment',
+          type: 'humanApproval',
+          label: 'Approve GitHub Comment',
+          config: {
+            summary: 'Review the exact proposed GitHub issue comment before execution.',
+            targetActionNodeId: 'post_comment',
+            proposalSourceNodeId: 'triage_agent',
+            expiryMinutes: 1440,
+            rejectionBehavior: 'fail_run',
+          },
+        },
+        {
+          id: 'post_comment',
+          type: 'githubAction',
+          label: 'Post Approved Comment',
+          config: {
+            operation: 'addComment',
+            owner: 'acme-org',
+            repo: 'flowforge-demo',
+            issueNumber: 1,
+            commentBody: '{{nodes.triage_agent.proposedComment}}',
+          },
+        },
+        {
+          id: 'triage_output',
+          type: 'output',
+          label: 'Governed Action Output',
+          config: { label: 'governed-triage-result' },
+        },
+      ],
+      edges: [
+        { from: 'gh_webhook', to: 'triage_agent', port: 'default' },
+        { from: 'triage_agent', to: 'approve_comment', port: 'default' },
+        { from: 'approve_comment', to: 'post_comment', port: 'default' },
+        { from: 'post_comment', to: 'triage_output', port: 'default' },
+      ],
+    },
+  },
 ];

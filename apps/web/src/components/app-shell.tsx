@@ -15,6 +15,7 @@ import {
   Menu,
   PlayCircle,
   Plus,
+  ScrollText,
   Users,
   X,
 } from 'lucide-react';
@@ -119,8 +120,16 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
     { href: '/', label: 'Dashboard', icon: LayoutDashboard, enabled: true },
     { href: '/workflows', label: 'Workflows', icon: GitBranch, enabled: true },
     { href: '/executions', label: 'Executions', icon: PlayCircle, enabled: true },
+    { href: '/approvals', label: 'Approvals', icon: CheckSquare, enabled: true },
     { href: '/credentials', label: 'Credentials', icon: KeyRound, enabled: true },
     { href: '/usage', label: 'AI & Quotas', icon: Cpu, enabled: true },
+    {
+      href: '/audit',
+      label: 'Audit Log',
+      icon: ScrollText,
+      enabled: can('audit:read'),
+      note: can('audit:read') ? undefined : 'Owner',
+    },
     {
       href: '/members',
       label: 'Members & RBAC',
@@ -130,10 +139,7 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
     },
   ];
 
-  const plannedItems = [
-    { label: 'Approvals', icon: CheckSquare, phase: 'Phase 8' },
-    { label: 'Observability', icon: Activity, phase: 'Phase 8' },
-  ];
+  const plannedItems = [{ label: 'Observability', icon: Activity, phase: 'Phase 9' }];
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between">

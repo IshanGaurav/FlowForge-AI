@@ -129,3 +129,14 @@ pnpm --filter @flowforge/scheduler dev
 5. Resize the browser to mobile width and verify the sidebar collapses cleanly behind the menu button.
 6. Click planned navigation items (e.g., `Workflows`, `Executions`) and confirm honest "Planned" cards appear with no fake metrics.
 7. Optionally stop Valkey (`docker compose stop valkey`), click **Re-check status**, confirm **API Degraded** + **Valkey Disconnected** (`503`), then run `docker compose start valkey` and re-check.
+
+## Phase 8 Local Demonstration (Governed Exact-Action Approvals, INR 0)
+
+1. Keep `CONNECTOR_LIVE_WRITES_ENABLED=false`, `AI_HOSTED_PROVIDERS_ENABLED=false`, and `OLLAMA_ENABLED=false` in `.env`.
+2. Start PostgreSQL + Valkey (`pnpm infra:up`), migrate (`pnpm db:migrate:deploy`), and run `pnpm dev`.
+3. Create **Fixture** credentials on `/credentials` (`GITHUB_WEBHOOK_SECRET` and `GITHUB_TOKEN`, both marked **Fixture**).
+4. In `/workflows`, create a workflow from the **`Governed AI GitHub Issue Triage (Approval-Gated)`** template, bind the two fixture credential references, and publish.
+5. Trigger via signed fixture webhook (or run the automated suite `pnpm test:approval-crash-experiment` and `pnpm test:e2e`).
+6. Open `/approvals` as an `OWNER` or `APPROVER` to inspect the exact frozen proposal JSON and SHA-256 digest, then **Approve** or **Reject**.
+7. Inspect `/executions/:id` for durable state, linked `effects` ledger (`CONFIRMED`), and `/audit?runId=...` for the append-only governance trail.
+8. Run `pnpm security:secrets` before committing to ensure zero real or provider-shaped literals enter tracked files or the staged Git index.

@@ -66,6 +66,26 @@ export class WorkspacePermissionGuard implements CanActivate {
     });
 
     if (!membership || !hasWorkspacePermission(membership.role, requiredPermission)) {
+      if (membership && requiredPermission === 'approvals:decide') {
+        const aidParam = request.params?.aid;
+        const parsedAid = WorkspaceIdSchema.safeParse(aidParam);
+        if (parsedAid.success) {
+          try {
+            await this.database.getClient().auditEvent.create({
+              data: {
+                workspaceId: parsedWid.data,
+                actorUserId: request.auth.userId,
+                action: 'approval.unauthorized_attempt',
+                resourceType: 'approval',
+                resourceId: parsedAid.data,
+                metadata: { role: membership.role, requiredPermission },
+              },
+            });
+          } catch {
+            // Never mask 403 authorization rejection.
+          }
+        }
+      }
       throw new ForbiddenException('Access denied for this workspace.');
     }
 

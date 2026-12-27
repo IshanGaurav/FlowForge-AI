@@ -133,6 +133,7 @@ export function createLiveSchedulerRuntime(
       await reconciler.reapExpiredOutboxClaims(config.outboxBatchSize);
       await reconciler.reapExpiredWorkerLeases(config.outboxBatchSize);
       await reconciler.promoteDueRetries(config.outboxBatchSize);
+      await reconciler.reapExpiredApprovals(config.outboxBatchSize);
       await reconciler.reconcileAbandonedUsageReservations(config.aiReservationStaleMs);
     },
     reconcileTick: async () => {

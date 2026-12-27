@@ -1,12 +1,13 @@
 # @flowforge/connectors
 
-**Status:** Phase 2 contract foundation only — GitHub, Slack, and allowlisted HTTP connectors are **not yet implemented**.
+**Status:** Phases 6–8 implemented — encrypted credential vault, SSRF-pinned HTTP transport, fixture-safe GitHub/Slack/HTTP connectors, and exact-action approval boundary enforcement.
 
-## Planned Responsibilities
+## Implemented Responsibilities
 
-- Least-privilege GitHub read/write connector and webhook verification
-- Allowlisted SSRF-safe HTTP connector
-- Slack notification connector
-- Effect ledger and outcome reconciliation interfaces
+- `CredentialCipher` AES-256-GCM vault with versioned keyring and AAD tenant/record/type binding
+- Centralized SSRF defense (`ipaddr.js`, DNS pinning, TLS verification, disabled redirects, no proxy inheritance)
+- GitHub (`githubRead`, `githubAction`), Slack (`slackNotify`), and HTTP (`httpRequest`) connectors with deterministic fixture providers
+- Defense-in-depth live-write gate (`CONNECTOR_LIVE_WRITES_ENABLED=false` default + mandatory `approvedProposal` frozen payload)
+- External effect reconciliation lookup contracts and cluster-wide Valkey quota limiter
 
 Must never be imported by `apps/web`.

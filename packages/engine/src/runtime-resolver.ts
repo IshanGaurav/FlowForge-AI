@@ -99,12 +99,17 @@ function edgeKey(fromNodeId: string, toNodeId: string, port: string): string {
  *    otherwise `INACTIVE`.
  * 2. A `PENDING` node is evaluated only once ALL of its incoming edges are resolved
  *    (none remain `UNRESOLVED`).
- * 3. If ZERO incoming edges are `ACTIVE`, the node becomes `SKIPPED`, all of its outgoing
+ * 3. If ANY governing `humanApproval` node for `nodeId` is `SKIPPED`, `FAILED`, or `CANCELLED`,
+ *    `nodeId` is forcibly marked `SKIPPED` even when other parallel inbound edges are `ACTIVE`,
+ *    preventing multi-inbound-path bypasses while allowing downstream joins to complete.
+ * 4. If a governing `humanApproval` node for `nodeId` has not yet reached `SUCCEEDED`,
+ *    `nodeId` stays `PENDING` (never becomes `READY` prematurely).
+ * 5. If ZERO incoming edges are `ACTIVE`, the node becomes `SKIPPED`, all of its outgoing
  *    edges become `INACTIVE`, and propagation continues downstream (BFS).
- * 4. If AT LEAST ONE incoming edge is `ACTIVE`:
+ * 6. If AT LEAST ONE incoming edge is `ACTIVE`:
  *    - When `runStopActive` is true (cancellation or failure stop), mark `CANCELLED`.
  *    - Otherwise mark `READY` (ready for outbox dispatch).
- * 5. Returns deterministic sorted arrays for repeatable transactions and lock ordering.
+ * 7. Returns deterministic sorted arrays for repeatable transactions and lock ordering.
  */
 export function resolveAfterNodeSuccess(input: {
   readonly nodes: readonly RuntimeNodeSnapshot[];
@@ -112,11 +117,25 @@ export function resolveAfterNodeSuccess(input: {
   readonly completedNodeId: string;
   readonly activePorts: readonly string[];
   readonly runStopActive: boolean;
+  readonly approvalTargetByApprovalNode?: ReadonlyMap<string, string>;
 }): DownstreamResolutionResult {
   const activePortSet = new Set(input.activePorts);
   const nodeStatus = new Map<string, NodeRunStatus>();
   for (const node of input.nodes) {
     nodeStatus.set(node.nodeId, node.status);
+  }
+
+  const approvalTargetMap = input.approvalTargetByApprovalNode;
+  const approvalNodesByTarget = new Map<string, string[]>();
+  if (approvalTargetMap) {
+    for (const [apprId, targetId] of approvalTargetMap.entries()) {
+      const existing = approvalNodesByTarget.get(targetId);
+      if (existing) {
+        existing.push(apprId);
+      } else {
+        approvalNodesByTarget.set(targetId, [apprId]);
+      }
+    }
   }
 
   const incoming = new Map<string, RuntimeEdgeSnapshot[]>();
@@ -165,6 +184,19 @@ export function resolveAfterNodeSuccess(input: {
     });
   };
 
+  const markNodeSkipped = (nodeId: string): void => {
+    nodeStatus.set(nodeId, 'SKIPPED');
+    newlySkippedSet.add(nodeId);
+    for (const outEdge of outgoing.get(nodeId) ?? []) {
+      setEdgeState(outEdge, 'INACTIVE');
+      queue.push(outEdge.toNodeId);
+    }
+    const boundTargetId = approvalTargetMap?.get(nodeId);
+    if (boundTargetId && nodeStatus.get(boundTargetId) === 'PENDING') {
+      queue.push(boundTargetId);
+    }
+  };
+
   // Step 1: resolve direct outgoing edges of the succeeded node.
   for (const edge of outgoing.get(input.completedNodeId) ?? []) {
     const nextState: Exclude<EdgeRunState, 'UNRESOLVED'> = activePortSet.has(edge.port)
@@ -174,7 +206,15 @@ export function resolveAfterNodeSuccess(input: {
     queue.push(edge.toNodeId);
   }
 
-  // Step 2: BFS downstream propagation for joins and skipped branches.
+  // If completedNodeId itself is already marked SKIPPED with a bound target, propagate immediately.
+  if (nodeStatus.get(input.completedNodeId) === 'SKIPPED') {
+    const boundTargetId = approvalTargetMap?.get(input.completedNodeId);
+    if (boundTargetId && nodeStatus.get(boundTargetId) === 'PENDING') {
+      queue.push(boundTargetId);
+    }
+  }
+
+  // Step 2: BFS downstream propagation for joins, skipped branches, and approval bindings.
   let head = 0;
   while (head < queue.length) {
     const nodeId = queue[head]!;
@@ -182,6 +222,24 @@ export function resolveAfterNodeSuccess(input: {
 
     if (nodeStatus.get(nodeId) !== 'PENDING') {
       continue;
+    }
+
+    const governingApprovals = approvalNodesByTarget.get(nodeId);
+    if (governingApprovals && governingApprovals.length > 0) {
+      const hasBlockedApproval = governingApprovals.some((apprId) => {
+        const st = nodeStatus.get(apprId);
+        return st === 'SKIPPED' || st === 'FAILED' || st === 'CANCELLED';
+      });
+      if (hasBlockedApproval) {
+        markNodeSkipped(nodeId);
+        continue;
+      }
+      const hasUnapprovedGoverning = governingApprovals.some(
+        (apprId) => nodeStatus.get(apprId) !== 'SUCCEEDED',
+      );
+      if (hasUnapprovedGoverning) {
+        continue;
+      }
     }
 
     const inboundEdges = incoming.get(nodeId) ?? [];
@@ -208,12 +266,7 @@ export function resolveAfterNodeSuccess(input: {
     }
 
     if (!hasActive) {
-      nodeStatus.set(nodeId, 'SKIPPED');
-      newlySkippedSet.add(nodeId);
-      for (const outEdge of outgoing.get(nodeId) ?? []) {
-        setEdgeState(outEdge, 'INACTIVE');
-        queue.push(outEdge.toNodeId);
-      }
+      markNodeSkipped(nodeId);
     } else if (input.runStopActive) {
       nodeStatus.set(nodeId, 'CANCELLED');
       newlyCancelledSet.add(nodeId);
@@ -245,7 +298,10 @@ export function planFailureStop(nodes: readonly RuntimeNodeSnapshot[]): string[]
   return nodes
     .filter(
       (node) =>
-        node.status === 'PENDING' || node.status === 'READY' || node.status === 'RETRY_WAIT',
+        node.status === 'PENDING' ||
+        node.status === 'READY' ||
+        node.status === 'RETRY_WAIT' ||
+        node.status === 'WAITING_APPROVAL',
     )
     .map((node) => node.nodeId)
     .sort();
@@ -268,7 +324,8 @@ export function planCooperativeCancellation(
     } else if (
       node.status === 'PENDING' ||
       node.status === 'READY' ||
-      node.status === 'RETRY_WAIT'
+      node.status === 'RETRY_WAIT' ||
+      node.status === 'WAITING_APPROVAL'
     ) {
       nodeIdsToCancel.push(node.nodeId);
     }
@@ -276,4 +333,30 @@ export function planCooperativeCancellation(
 
   nodeIdsToCancel.sort();
   return { nodeIdsToCancel, hasInFlightRunningNodes };
+}
+
+/**
+ * Resolves downstream edges and join nodes when a `humanApproval` node is rejected
+ * with `rejectionBehavior: 'skip_target'`. Marks outgoing edges `INACTIVE`, forces
+ * the bound `targetActionNodeId` to `SKIPPED` (even if other inbound paths are `ACTIVE`),
+ * and propagates `SKIPPED` downstream cleanly without deadlocking parallel joins.
+ */
+export function resolveAfterApprovalSkipped(input: {
+  readonly nodes: readonly RuntimeNodeSnapshot[];
+  readonly edges: readonly RuntimeEdgeSnapshot[];
+  readonly approvalNodeId: string;
+  readonly runStopActive: boolean;
+  readonly approvalTargetByApprovalNode?: ReadonlyMap<string, string>;
+}): DownstreamResolutionResult {
+  const nodesWithSkippedApproval = input.nodes.map((node) =>
+    node.nodeId === input.approvalNodeId ? { ...node, status: 'SKIPPED' as const } : node,
+  );
+  return resolveAfterNodeSuccess({
+    nodes: nodesWithSkippedApproval,
+    edges: input.edges,
+    completedNodeId: input.approvalNodeId,
+    activePorts: [],
+    runStopActive: input.runStopActive,
+    approvalTargetByApprovalNode: input.approvalTargetByApprovalNode,
+  });
 }

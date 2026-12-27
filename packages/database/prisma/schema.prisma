@@ -28,6 +28,7 @@ model User {
   publishedWorkflowVersion WorkflowVersion[] @relation("WorkflowVersionPublishedBy")
   auditEvents              AuditEvent[]      @relation("AuditEventActor")
   initiatedWorkflowRuns    WorkflowRun[]     @relation("WorkflowRunInitiatedBy")
+  decidedApprovals         Approval[]        @relation("ApprovalDecidedBy")
 
   @@map("users")
 }
@@ -69,6 +70,7 @@ model Workspace {
   aiPolicy          WorkspaceAiPolicy?
   agentSteps        AgentStep[]
   usageReservations UsageReservation[]
+  approvals         Approval[]
 
   @@map("workspaces")
 }
@@ -130,6 +132,7 @@ model WorkflowVersion {
   activeForWorkflow Workflow[]    @relation("WorkflowActiveVersion")
   runs              WorkflowRun[] @relation("WorkflowVersionRuns")
   triggers          Trigger[]     @relation("WorkflowVersionTriggers")
+  approvals         Approval[]    @relation("WorkflowVersionApprovals")
 
   @@unique([workspaceId, id], map: "uq_workflow_versions_workspace_id")
   @@unique([workspaceId, workflowId, id], map: "uq_workflow_versions_ws_wf_id")
@@ -152,6 +155,7 @@ model AuditEvent {
 
   @@index([workspaceId, createdAt(sort: Desc)], map: "idx_audit_events_workspace_created")
   @@index([workspaceId, resourceType, resourceId], map: "idx_audit_events_resource")
+  @@index([workspaceId, action, createdAt(sort: Desc)], map: "idx_audit_events_ws_action_created")
   @@map("audit_events")
 }
 
@@ -260,6 +264,7 @@ model WorkflowRun {
   effects         Effect[]
   agentSteps      AgentStep[]
   usageReservations UsageReservation[]
+  approvals       Approval[]
 
   @@unique([workspaceId, id], map: "uq_workflow_runs_workspace_id")
   @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "idx_workflow_runs_ws_created_id")
@@ -297,6 +302,8 @@ model NodeRun {
   outboxItems Outbox[]
   effects     Effect[]
   agentSteps  AgentStep[]
+  approvalRequests Approval[] @relation("ApprovalNodeRun")
+  approvalTargets  Approval[] @relation("ApprovalTargetNodeRun")
 
   @@unique([runId, nodeId], map: "uq_node_runs_run_node")
   @@unique([workspaceId, id], map: "uq_node_runs_workspace_id")
@@ -436,6 +443,7 @@ model Credential {
   nonce            Bytes
   authTag          Bytes          @map("auth_tag")
   keyVersion       String         @map("key_version") @db.VarChar(32)
+  secretVersion    Int            @default(1) @map("secret_version")
   metadata         Json           @default("{}") @db.JsonB
   isFixture        Boolean        @default(false) @map("is_fixture")
   lastTestStatus   String?        @map("last_test_status") @db.VarChar(32)
@@ -448,6 +456,7 @@ model Credential {
   workspace         Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   triggers          Trigger[]         @relation("TriggerCredential")
   webhookDeliveries WebhookDelivery[] @relation("WebhookConnection")
+  approvals         Approval[]        @relation("ApprovalCredential")
 
   @@unique([workspaceId, id], map: "uq_credentials_workspace_id")
   @@index([workspaceId, type, revokedAt], map: "idx_credentials_ws_type_revoked")
@@ -521,6 +530,8 @@ model Effect {
   action              String       @db.VarChar(64)
   transportMode       String       @default("fixture") @map("transport_mode") @db.VarChar(16)
   requestDigest       String       @map("request_digest") @db.VarChar(64)
+  approvalId          String?      @map("approval_id") @db.Uuid
+  approvalDigest      String?      @map("approval_digest") @db.VarChar(64)
   status              EffectStatus @default(INTENT_RECORDED)
   externalRef         String?      @map("external_ref") @db.VarChar(256)
   sanitizedMeta       Json         @default("{}") @map("sanitized_meta") @db.JsonB
@@ -537,6 +548,7 @@ model Effect {
   workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   run       WorkflowRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_effects_ws_run")
   nodeRun   NodeRun     @relation(fields: [workspaceId, runId, nodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_effects_ws_run_node")
+  approval  Approval?   @relation("EffectApproval", fields: [workspaceId, runId, approvalId], references: [workspaceId, runId, id], onDelete: Restrict, map: "fk_effects_ws_run_approval")
 
   @@unique([workspaceId, logicalEffectKey], map: "uq_effects_ws_logical_key")
   @@index([workspaceId, status, updatedAt], map: "idx_effects_ws_status_updated")
@@ -659,4 +671,72 @@ model UsageReservation {
   @@index([windowStart, status], map: "idx_usage_reservations_global_window_status")
   @@index([status, createdAt], map: "idx_usage_reservations_status_created")
   @@map("usage_reservations")
+}
+
+// ============================================================
+// Phase 8 — Human-in-the-Loop Approvals & Exact-Action Governance
+// ============================================================
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  CANCELLED
+  INVALIDATED
+}
+
+model Approval {
+  id                    String         @id @default(uuid()) @db.Uuid
+  workspaceId           String         @map("workspace_id") @db.Uuid
+  runId                 String         @map("run_id") @db.Uuid
+  workflowId            String         @map("workflow_id") @db.Uuid
+  workflowVersionId     String         @map("workflow_version_id") @db.Uuid
+  approvalNodeRunId     String         @map("approval_node_run_id") @db.Uuid
+  approvalNodeId        String         @map("approval_node_id") @db.VarChar(64)
+  targetActionNodeRunId String         @map("target_action_node_run_id") @db.Uuid
+  targetActionNodeId    String         @map("target_action_node_id") @db.VarChar(64)
+  connectorKind         String         @map("connector_kind") @db.VarChar(32)
+  operation             String         @db.VarChar(64)
+  destination           String         @db.VarChar(512)
+  credentialId          String?        @map("credential_id") @db.Uuid
+  credentialVersion     Int?           @map("credential_version")
+  credentialKeyVersion  String?        @map("credential_key_version") @db.VarChar(32)
+  transportMode         String         @default("fixture") @map("transport_mode") @db.VarChar(16)
+  summary               String         @db.VarChar(500)
+  rejectionBehavior     String         @default("fail_run") @map("rejection_behavior") @db.VarChar(32)
+  sourceProvider        String?        @map("source_provider") @db.VarChar(32)
+  sourceModel           String?        @map("source_model") @db.VarChar(128)
+  sourceIsMock          Boolean        @default(false) @map("source_is_mock")
+  normalizedProposal    Json           @map("normalized_proposal") @db.JsonB
+  proposalDigest        String         @map("proposal_digest") @db.VarChar(64)
+  status                ApprovalStatus @default(PENDING)
+  expiresAt             DateTime       @map("expires_at") @db.Timestamptz(6)
+  decidedByUserId       String?        @map("decided_by_user_id") @db.Uuid
+  decidedAt             DateTime?      @map("decided_at") @db.Timestamptz(6)
+  decision              String?        @db.VarChar(16)
+  decisionReason        String?        @map("decision_reason") @db.VarChar(500)
+  invalidatedAt         DateTime?      @map("invalidated_at") @db.Timestamptz(6)
+  invalidationReason    String?        @map("invalidation_reason") @db.VarChar(256)
+  consumedAt            DateTime?      @map("consumed_at") @db.Timestamptz(6)
+  consumedEffectKey     String?        @map("consumed_effect_key") @db.VarChar(128)
+  createdAt             DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace       Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run             WorkflowRun     @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_approvals_ws_run")
+  workflowVersion WorkflowVersion @relation("WorkflowVersionApprovals", fields: [workspaceId, workflowId, workflowVersionId], references: [workspaceId, workflowId, id], onDelete: Restrict, map: "fk_approvals_ws_wf_version")
+  approvalNodeRun NodeRun         @relation("ApprovalNodeRun", fields: [workspaceId, runId, approvalNodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_approvals_approval_node")
+  targetNodeRun   NodeRun         @relation("ApprovalTargetNodeRun", fields: [workspaceId, runId, targetActionNodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_approvals_target_node")
+  credential      Credential?     @relation("ApprovalCredential", fields: [workspaceId, credentialId], references: [workspaceId, id], onDelete: Restrict, map: "fk_approvals_ws_credential")
+  decidedBy       User?           @relation("ApprovalDecidedBy", fields: [decidedByUserId], references: [id], onDelete: SetNull)
+  effects         Effect[]        @relation("EffectApproval")
+
+  @@unique([workspaceId, runId, id], map: "uq_approvals_ws_run_id")
+  @@unique([workspaceId, runId, approvalNodeRunId, targetActionNodeRunId], map: "uq_approvals_run_approval_target")
+  @@index([workspaceId, status, createdAt(sort: Desc)], map: "idx_approvals_ws_status_created")
+  @@index([status, expiresAt(sort: Asc)], map: "idx_approvals_pending_expires")
+  @@index([workspaceId, runId, createdAt(sort: Asc)], map: "idx_approvals_ws_run")
+  @@index([workspaceId, runId, targetActionNodeRunId, status], map: "idx_approvals_target_lookup")
+  @@map("approvals")
 }

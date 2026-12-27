@@ -5,7 +5,13 @@ import {
   type AddMemberRequest,
   type AiProvidersStatusResponse,
   type ApiErrorDetail,
+  type ApprovalDetail,
+  type ApprovalStatus,
   type AuthMeResponse,
+  type DecideApprovalRequest,
+  type DecideApprovalResponse,
+  type ListApprovalsResponse,
+  type ListAuditEventsResponse,
   type CreateCredentialRequest,
   type CreateTriggerRequest,
   type CreateWorkflowRequest,
@@ -625,4 +631,63 @@ export const apiAi = {
     requestSameOrigin<WorkspaceAiUsageSummary>(`/api/v1/workspaces/${workspaceId}/ai/usage`),
   getProviders: (workspaceId: string) =>
     requestSameOrigin<AiProvidersStatusResponse>(`/api/v1/workspaces/${workspaceId}/ai/providers`),
+};
+
+// --- Approvals & Governance (Phase 8) ---
+export const apiApprovals = {
+  list: (
+    workspaceId: string,
+    params: { status?: ApprovalStatus; runId?: string; cursor?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.runId) qs.set('runId', params.runId);
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestSameOrigin<ListApprovalsResponse>(
+      `/api/v1/workspaces/${workspaceId}/approvals${suffix}`,
+    );
+  },
+  get: (workspaceId: string, approvalId: string) =>
+    requestSameOrigin<ApprovalDetail>(`/api/v1/workspaces/${workspaceId}/approvals/${approvalId}`),
+  decide: (
+    workspaceId: string,
+    approvalId: string,
+    payload: DecideApprovalRequest,
+    csrfToken: string,
+  ) =>
+    requestSameOrigin<DecideApprovalResponse>(
+      `/api/v1/workspaces/${workspaceId}/approvals/${approvalId}/decision`,
+      {
+        method: 'POST',
+        body: payload,
+        csrfToken,
+      },
+    ),
+};
+
+// --- Append-only Audit Trail (Phase 8) ---
+export const apiAudit = {
+  list: (
+    workspaceId: string,
+    params: {
+      action?: string;
+      resourceType?: string;
+      runId?: string;
+      cursor?: string;
+      limit?: number;
+    } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.action) qs.set('action', params.action);
+    if (params.resourceType) qs.set('resourceType', params.resourceType);
+    if (params.runId) qs.set('runId', params.runId);
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestSameOrigin<ListAuditEventsResponse>(
+      `/api/v1/workspaces/${workspaceId}/audit-events${suffix}`,
+    );
+  },
 };

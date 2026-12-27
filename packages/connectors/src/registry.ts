@@ -4,6 +4,7 @@ import { canonicalizeJson } from '@flowforge/engine';
 import { InMemoryFixtureProvider } from './fixture/in-memory-fixture-provider';
 import { createGitHubActionConnector, createGitHubReadConnector } from './github/github-connector';
 import { createHttpRequestConnector } from './http/http-connector';
+import type { executeSsrfProtectedRequest } from './http/ssrf-policy';
 import { createSlackNotifyConnector } from './slack/slack-connector';
 import type { ConnectorDescriptor, FixtureProviderClient } from './types';
 
@@ -70,13 +71,19 @@ export class ConnectorRegistry {
   }
 }
 
+export interface DefaultConnectorRegistryOptions {
+  readonly liveTransport?: typeof executeSsrfProtectedRequest;
+}
+
 export function createDefaultConnectorRegistry(
   fixtureProvider?: FixtureProviderClient,
+  options?: DefaultConnectorRegistryOptions,
 ): ConnectorRegistry {
   const fixture = fixtureProvider ?? new InMemoryFixtureProvider();
+  const liveTransport = options?.liveTransport;
   return new ConnectorRegistry(fixture)
     .register(createGitHubReadConnector(fixture))
-    .register(createGitHubActionConnector(fixture))
-    .register(createSlackNotifyConnector(fixture))
-    .register(createHttpRequestConnector(fixture));
+    .register(createGitHubActionConnector(fixture, liveTransport))
+    .register(createSlackNotifyConnector(fixture, liveTransport))
+    .register(createHttpRequestConnector(fixture, liveTransport));
 }

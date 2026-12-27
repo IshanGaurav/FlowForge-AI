@@ -38,9 +38,10 @@ const IMPLEMENTED_CAPABILITIES = [
   'queue-to-db-reconciliation',
   'scheduled-workflow-triggers',
   'external-effect-reconciliation',
+  'human-approval-timeouts',
 ] as const;
 
-const PLANNED_CAPABILITIES = ['human-approval-timeouts'] as const;
+const PLANNED_CAPABILITIES = [] as const;
 
 /**
  * Independent scheduler & reconciler process.

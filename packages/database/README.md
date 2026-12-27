@@ -4,10 +4,8 @@ Server-only PostgreSQL persistence layer built with Prisma ORM 7.10.1 and `@pris
 
 ## Phase 2 Foundation Entities
 
-- `User` (`users`)
-- `Session` (`sessions`)
-- `Workspace` (`workspaces`)
-- `Membership` (`memberships`) with unique `(workspace_id, user_id)` constraint
+- `User` (`users`), `Session` (`sessions`), `Workspace` (`workspaces`), `Membership` (`memberships`)
+- Phase 3–8 entities: `Workflow`, `WorkflowVersion`, `AuditEvent`, `WorkflowRun`, `NodeRun`, `EdgeRun`, `NodeAttempt`, `Outbox`, `ExecutionEvent`, `Credential` (with `secret_version`), `Trigger`, `WebhookDelivery`, `Effect` (linked to `approval_id` / `approval_digest`), `WorkspaceAiPolicy`, `AgentStep`, `UsageReservation`, and `Approval` (8 additive Prisma migrations).
 
 ## Development Seed Security
 

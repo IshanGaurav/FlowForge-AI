@@ -10,6 +10,8 @@ import {
   type WorkflowNode,
 } from '@flowforge/contracts';
 
+import { isSideEffectingWorkflowNode } from './approvals';
+
 const UNSAFE_EXPRESSION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DISALLOWED_CODE_PATTERN = /\b(?:eval|new\s+Function|require\s*\(|child_process)\b/i;
 
@@ -377,6 +379,93 @@ export function validateWorkflowGraph(
           message: `Node "${nodeId}" is not reachable from trigger "${rootId}".`,
         });
       }
+    }
+  }
+
+  // Exact-action humanApproval binding validation (Phase 8).
+  const boundActionTargets = new Map<string, string>();
+  for (const node of nodeMap.values()) {
+    if (node.type !== 'humanApproval') {
+      continue;
+    }
+    const cfg = (node.config ?? {}) as Record<string, unknown>;
+    const targetId =
+      typeof cfg.targetActionNodeId === 'string' ? cfg.targetActionNodeId.trim() : '';
+    const proposalSourceId =
+      typeof cfg.proposalSourceNodeId === 'string' ? cfg.proposalSourceNodeId.trim() : '';
+
+    if (proposalSourceId && !nodeMap.has(proposalSourceId)) {
+      errors.push({
+        code: 'INVALID_PROPOSAL_SOURCE_NODE',
+        category: 'config',
+        nodeId: node.id,
+        message: `Human approval node "${node.id}" references unknown proposalSourceNodeId "${proposalSourceId}".`,
+      });
+    }
+
+    if (!targetId) {
+      errors.push({
+        code: 'MISSING_APPROVAL_TARGET_ACTION',
+        category: 'config',
+        nodeId: node.id,
+        message: `Human approval node "${node.id}" must bind an explicit targetActionNodeId.`,
+      });
+      continue;
+    }
+
+    const targetNode = nodeMap.get(targetId);
+    if (!targetNode) {
+      errors.push({
+        code: 'INVALID_APPROVAL_TARGET_NODE',
+        category: 'config',
+        nodeId: node.id,
+        message: `Human approval node "${node.id}" references unknown targetActionNodeId "${targetId}".`,
+      });
+      continue;
+    }
+
+    if (!isSideEffectingWorkflowNode(targetNode)) {
+      errors.push({
+        code: 'APPROVAL_TARGET_NOT_MUTATION',
+        category: 'config',
+        nodeId: node.id,
+        message: `Human approval node "${node.id}" target "${targetId}" (${targetNode.type}) is not a side-effecting mutation node.`,
+      });
+      continue;
+    }
+
+    const existingApprover = boundActionTargets.get(targetId);
+    if (existingApprover) {
+      errors.push({
+        code: 'DUPLICATE_APPROVAL_TARGET_BINDING',
+        category: 'config',
+        nodeId: node.id,
+        message: `Action node "${targetId}" is already bound to approval node "${existingApprover}". Each mutation may have at most one approval gate.`,
+      });
+      continue;
+    }
+    boundActionTargets.set(targetId, node.id);
+
+    // Ensure the bound target action node is strictly downstream of this approval node via BFS.
+    const reachable = new Set<string>();
+    const bfs: string[] = [...(adjacency.get(node.id) ?? [])];
+    let idx = 0;
+    while (idx < bfs.length) {
+      const curr = bfs[idx]!;
+      idx += 1;
+      if (reachable.has(curr)) continue;
+      reachable.add(curr);
+      for (const nxt of adjacency.get(curr) ?? []) {
+        if (!reachable.has(nxt)) bfs.push(nxt);
+      }
+    }
+    if (!reachable.has(targetId)) {
+      errors.push({
+        code: 'APPROVAL_TARGET_NOT_DOWNSTREAM',
+        category: 'structure',
+        nodeId: node.id,
+        message: `Target action node "${targetId}" must be reachable downstream from humanApproval node "${node.id}".`,
+      });
     }
   }
 

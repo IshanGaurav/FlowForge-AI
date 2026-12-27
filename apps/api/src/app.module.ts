@@ -1,5 +1,6 @@
 import { DynamicModule, MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { AiModule } from './ai/ai.module';
+import { ApprovalsModule } from './approvals/approvals.module';
 import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { CorrelationIdMiddleware } from './common/middleware/correlation-id.middleware';
@@ -32,6 +33,7 @@ export class AppModule implements NestModule {
         WorkflowsModule,
         TriggersModule,
         RunsModule,
+        ApprovalsModule,
       ],
     };
   }

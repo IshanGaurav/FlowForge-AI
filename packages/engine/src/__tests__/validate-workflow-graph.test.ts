@@ -30,8 +30,8 @@ describe('validateWorkflowGraph (Kahn O(V+E))', () => {
     expect(result.topologicalOrder).toEqual(['start', 't1', 'end']);
   });
 
-  it('distinguishes structural validity from execution capability for Phase 8 approval nodes', () => {
-    const result = validateWorkflowGraph({
+  it('requires explicit downstream targetActionNodeId binding on Phase 8 humanApproval nodes', () => {
+    const unbound = validateWorkflowGraph({
       schemaVersion: 1,
       nodes: [
         { id: 'start', type: 'manualTrigger', config: {} },
@@ -47,11 +47,45 @@ describe('validateWorkflowGraph (Kahn O(V+E))', () => {
         { from: 'approval', to: 'end', port: 'default' },
       ],
     });
-    expect(result.valid).toBe(true);
-    expect(result.structureValid).toBe(true);
-    expect(result.configValid).toBe(true);
-    expect(result.executableInCurrentPhase).toBe(false);
-    expect(result.unsupportedExecutionNodeTypes).toEqual(['humanApproval']);
+    expect(unbound.valid).toBe(false);
+    expect(unbound.configValid).toBe(false);
+    expect(unbound.errors.some((e) => e.code === 'MISSING_APPROVAL_TARGET_ACTION')).toBe(true);
+
+    const bound = validateWorkflowGraph({
+      schemaVersion: 1,
+      nodes: [
+        { id: 'start', type: 'manualTrigger', config: {} },
+        {
+          id: 'approval',
+          type: 'humanApproval',
+          config: {
+            summary: 'Approve external comment before posting.',
+            targetActionNodeId: 'comment',
+            expiryMinutes: 60,
+          },
+        },
+        {
+          id: 'comment',
+          type: 'githubAction',
+          config: {
+            operation: 'addComment',
+            owner: 'acme',
+            repo: 'demo',
+            issueNumber: 1,
+            commentBody: 'Hello reviewer',
+          },
+        },
+        { id: 'end', type: 'output', config: {} },
+      ],
+      edges: [
+        { from: 'start', to: 'approval', port: 'default' },
+        { from: 'approval', to: 'comment', port: 'default' },
+        { from: 'comment', to: 'end', port: 'default' },
+      ],
+    });
+    expect(bound.valid).toBe(true);
+    expect(bound.executableInCurrentPhase).toBe(true);
+    expect(bound.unsupportedExecutionNodeTypes).toEqual([]);
   });
 
   it('accepts valid conditional fork and join graphs', () => {

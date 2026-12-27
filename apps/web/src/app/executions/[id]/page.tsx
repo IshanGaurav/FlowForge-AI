@@ -233,7 +233,11 @@ export default function ExecutionDetailPage() {
                   data-testid="rerun-version-btn"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  {busy === 'rerun' ? 'Creating Rerun...' : `Rerun v${run.workflowVersionNumber}`}
+                  {busy === 'rerun'
+                    ? 'Creating Rerun...'
+                    : run.approvals && run.approvals.length > 0
+                      ? `Rerun v${run.workflowVersionNumber} (Fresh Approval)`
+                      : `Rerun v${run.workflowVersionNumber}`}
                 </Button>
               )}
             </div>
@@ -403,6 +407,82 @@ export default function ExecutionDetailPage() {
                 ))}
               </CardContent>
             </Card>
+
+            {/* Human Approvals & Governance (Phase 8) */}
+            {run.approvals && run.approvals.length > 0 && (
+              <Card className="min-w-0" data-testid="run-approvals-card">
+                <CardHeader>
+                  <CardTitle>Human Approvals &amp; Governance ({run.approvals.length})</CardTitle>
+                  <CardDescription>
+                    Exact-action authorizations bound to immutable proposal digests. Reruns never
+                    inherit approvals from previous executions.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  {run.approvals.map((appr) => (
+                    <div
+                      key={appr.id}
+                      className="space-y-2 rounded-md border border-[#263042] bg-[#121720] p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-tech font-semibold text-[#eef2f7]">
+                            {appr.operation}
+                          </span>
+                          <Badge
+                            variant={
+                              appr.status === 'APPROVED'
+                                ? 'teal'
+                                : appr.status === 'PENDING'
+                                  ? 'amber'
+                                  : 'rose'
+                            }
+                            data-testid={`approval-status-${appr.id}`}
+                          >
+                            {appr.status}
+                          </Badge>
+                          <Badge variant="neutral">{appr.transportMode}</Badge>
+                          {appr.sourceIsMock && <Badge variant="amber">MOCK AI</Badge>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Link href={`/approvals?selected=${appr.id}`}>
+                            <Button variant="secondary" size="sm">
+                              {appr.status === 'PENDING' ? 'Review & Decide' : 'Inspect Approval'}
+                            </Button>
+                          </Link>
+                          {can('audit:read') && (
+                            <Link href={`/audit?runId=${run.id}`}>
+                              <Button variant="ghost" size="sm">
+                                Audit Trail
+                              </Button>
+                            </Link>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-[#cbd5e1]">{appr.summary}</p>
+                      <p className="font-mono-tech text-[10px] text-[#94a3b8] break-all">
+                        dest={appr.destination} · target={appr.targetActionNodeId} · digest=
+                        {appr.proposalDigest.slice(0, 16)}… · expires=
+                        {new Date(appr.expiresAt).toLocaleString()}
+                      </p>
+                      {appr.decidedAt && (
+                        <p className="text-[11px] text-[#94a3b8]">
+                          Decision: <strong className="text-[#eef2f7]">{appr.decision}</strong> by{' '}
+                          {appr.decidedByEmail ?? appr.decidedByUserId ?? 'reviewer'} at{' '}
+                          {new Date(appr.decidedAt).toLocaleString()}
+                          {appr.decisionReason ? ` — "${appr.decisionReason}"` : ''}
+                        </p>
+                      )}
+                      {appr.invalidationReason && (
+                        <p className="text-[11px] text-[#fecdd3]">
+                          Invalidated: {appr.invalidationReason}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            )}
 
             {/* Agent Execution Inspector (Phase 7) */}
             {run.agentSteps && run.agentSteps.length > 0 && (

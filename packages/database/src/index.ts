@@ -15,6 +15,7 @@ export {
   AgentStepKind,
   AgentStepStatus,
   UsageReservationStatus,
+  ApprovalStatus,
 } from './generated/prisma/client';
 export type {
   User,
@@ -37,6 +38,7 @@ export type {
   WorkspaceAiPolicy,
   AgentStep,
   UsageReservation,
+  Approval,
 } from './generated/prisma/client';
 export {
   createPrismaClient,

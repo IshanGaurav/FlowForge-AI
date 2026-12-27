@@ -197,6 +197,9 @@ jobs:
       - name: Run agentic AI crash recovery experiment
         run: pnpm run test:agent-crash-experiment
 
+      - name: Run human approval pause/resume crash recovery experiment
+        run: pnpm run test:approval-crash-experiment
+
       - name: Run offline deterministic agent evaluation
         run: pnpm run eval:agent
 

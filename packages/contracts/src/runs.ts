@@ -5,6 +5,7 @@ import { PaginationMetaSchema } from './api';
 import { WorkflowLayoutSchema } from './workflows';
 import { EffectSummarySchema } from './triggers';
 import { AgentStepSummarySchema } from './agent';
+import { ApprovalSummarySchema } from './approvals';
 
 export const WORKFLOW_EXECUTION_QUEUE_NAME = 'flowforge-workflow-nodes' as const;
 
@@ -182,6 +183,7 @@ export const WorkflowRunDetailSchema = WorkflowRunSummarySchema.extend({
   edgeRuns: z.array(EdgeRunSummarySchema),
   effects: z.array(EffectSummarySchema).default([]),
   agentSteps: z.array(AgentStepSummarySchema).default([]),
+  approvals: z.array(ApprovalSummarySchema).default([]),
 });
 
 export const CreateWorkflowRunResponseSchema = z.object({

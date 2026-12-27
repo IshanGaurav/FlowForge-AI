@@ -27,6 +27,7 @@ import {
 } from '@flowforge/database';
 import {
   DEFAULT_RETRY_POLICY,
+  buildApprovalTargetMap,
   evaluateRetryDecision,
   evaluateWorkflowRunFinalStatus,
   planFailureStop,
@@ -595,6 +596,23 @@ export class RecoveryReconciler {
               }),
             ]);
 
+            await tx.auditEvent.create({
+              data: {
+                workspaceId: candidate.workspace_id,
+                actorUserId: null,
+                action: 'effect.confirmed',
+                resourceType: 'effect',
+                resourceId: effect.id,
+                metadata: {
+                  runId: run.id,
+                  nodeId: node.nodeId,
+                  logicalEffectKey: effect.logicalEffectKey,
+                  externalRef: externalReconciliation.result.externalRef ?? null,
+                  reconciled: true,
+                },
+              },
+            });
+
             const resolution = resolveAfterNodeSuccess({
               nodes: allNodes.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
               edges: allEdges.map((e) => ({
@@ -606,6 +624,9 @@ export class RecoveryReconciler {
               completedNodeId: node.nodeId,
               activePorts: ['default'],
               runStopActive: run.stopReason !== null,
+              approvalTargetByApprovalNode: buildApprovalTargetMap(
+                run.workflowVersion.definition as unknown as WorkflowDefinition,
+              ),
             });
 
             for (const edgeUpdate of resolution.edgeUpdates) {
@@ -742,6 +763,23 @@ export class RecoveryReconciler {
                 data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
               });
             }
+
+            await tx.auditEvent.create({
+              data: {
+                workspaceId: candidate.workspace_id,
+                actorUserId: null,
+                action: 'effect.needs_review',
+                resourceType: 'effect',
+                resourceId: effect.id,
+                metadata: {
+                  runId: run.id,
+                  nodeId: node.nodeId,
+                  logicalEffectKey: effect.logicalEffectKey,
+                  note: externalReconciliation.result.note.slice(0, 240),
+                  reconciled: true,
+                },
+              },
+            });
 
             reconEvents.push(
               {
@@ -1148,6 +1186,200 @@ export class RecoveryReconciler {
     }
 
     return redispatched;
+  }
+
+  /**
+   * Transitions overdue `PENDING` human approvals to `EXPIRED` using authoritative
+   * PostgreSQL time (`NOW()`). Cancels dependent pending/waiting work and finalizes
+   * the workflow run as `FAILED` once zero `RUNNING` siblings remain.
+   */
+  async reapExpiredApprovals(batchSize = 25): Promise<number> {
+    const candidates = await this.prisma.$queryRaw<
+      Array<{ id: string; workspace_id: string; run_id: string }>
+    >`
+      SELECT "id", "workspace_id", "run_id"
+      FROM "approvals"
+      WHERE "status" = 'PENDING'::"ApprovalStatus"
+        AND "expires_at" <= NOW()
+      ORDER BY "expires_at" ASC
+      LIMIT ${batchSize}
+    `;
+
+    let expiredCount = 0;
+    for (const candidate of candidates) {
+      const didExpire = await this.prisma.$transaction(async (tx) => {
+        const locked = await lockWorkflowRunForUpdate(tx, candidate.workspace_id, candidate.run_id);
+        if (!locked) {
+          return false;
+        }
+
+        const now = await getDbNow(tx);
+        const approval = await tx.approval.findFirst({
+          where: {
+            id: candidate.id,
+            workspaceId: candidate.workspace_id,
+            runId: candidate.run_id,
+          },
+        });
+        if (
+          !approval ||
+          approval.status !== 'PENDING' ||
+          approval.expiresAt.getTime() > now.getTime()
+        ) {
+          return false;
+        }
+
+        const run = await tx.workflowRun.findUnique({
+          where: { id: candidate.run_id },
+          select: { id: true, status: true, stopReason: true, errorCode: true, errorMessage: true },
+        });
+        if (!run) {
+          return false;
+        }
+
+        await tx.approval.update({
+          where: { id: approval.id },
+          data: { status: 'EXPIRED' },
+        });
+
+        await tx.nodeRun.updateMany({
+          where: {
+            id: approval.approvalNodeRunId,
+            runId: run.id,
+            status: 'WAITING_APPROVAL',
+          },
+          data: {
+            status: 'FAILED',
+            errorClass: 'TIMEOUT',
+            errorCode: 'APPROVAL_EXPIRED',
+            errorMessage: 'Approval window expired before an authorized reviewer decided.',
+            completedAt: now,
+          },
+        });
+
+        const stopReason = run.stopReason ?? 'APPROVAL_EXPIRED';
+        const runIsTerminal =
+          run.status === 'SUCCEEDED' ||
+          run.status === 'FAILED' ||
+          run.status === 'CANCELLED' ||
+          run.status === 'NEEDS_REVIEW';
+
+        const events: Array<{ type: string; payload: Record<string, unknown> }> = [
+          {
+            type: 'approval.expired',
+            payload: {
+              approvalId: approval.id,
+              nodeId: approval.approvalNodeId,
+              targetActionNodeId: approval.targetActionNodeId,
+              expiresAt: approval.expiresAt.toISOString(),
+            },
+          },
+          {
+            type: 'node.failed',
+            payload: {
+              nodeId: approval.approvalNodeId,
+              nodeRunId: approval.approvalNodeRunId,
+              errorClass: 'TIMEOUT',
+              errorCode: 'APPROVAL_EXPIRED',
+            },
+          },
+        ];
+
+        await tx.auditEvent.create({
+          data: {
+            workspaceId: candidate.workspace_id,
+            actorUserId: null,
+            action: 'approval.expired',
+            resourceType: 'approval',
+            resourceId: approval.id,
+            metadata: {
+              runId: run.id,
+              approvalNodeId: approval.approvalNodeId,
+              targetActionNodeId: approval.targetActionNodeId,
+              destination: approval.destination,
+              proposalDigest: approval.proposalDigest,
+            },
+          },
+        });
+
+        if (!runIsTerminal) {
+          await tx.workflowRun.update({
+            where: { id: run.id },
+            data: {
+              stopReason,
+              errorCode: run.errorCode ?? 'APPROVAL_EXPIRED',
+              errorMessage:
+                run.errorMessage ??
+                `Approval "${approval.approvalNodeId}" expired before a reviewer decided.`,
+            },
+          });
+
+          const siblingNodes = await tx.nodeRun.findMany({
+            where: { runId: run.id },
+            select: { nodeId: true, status: true },
+          });
+          const toCancel = planFailureStop(
+            siblingNodes.map((n) => ({ nodeId: n.nodeId, status: n.status as NodeRunStatus })),
+          );
+          if (toCancel.length > 0) {
+            await tx.nodeRun.updateMany({
+              where: { runId: run.id, nodeId: { in: toCancel } },
+              data: { status: 'CANCELLED', nextAttemptAt: null, completedAt: now },
+            });
+          }
+
+          const otherPending = await tx.approval.findMany({
+            where: { workspaceId: candidate.workspace_id, runId: run.id, status: 'PENDING' },
+            select: { id: true },
+          });
+          if (otherPending.length > 0) {
+            await tx.approval.updateMany({
+              where: { id: { in: otherPending.map((a) => a.id) }, status: 'PENDING' },
+              data: { status: 'CANCELLED' },
+            });
+            for (const other of otherPending) {
+              events.push({
+                type: 'approval.cancelled',
+                payload: { approvalId: other.id, reason: 'APPROVAL_EXPIRED' },
+              });
+            }
+          }
+
+          const finalNodes = await tx.nodeRun.findMany({
+            where: { runId: run.id },
+            select: { status: true },
+          });
+          const finalStatus = evaluateWorkflowRunFinalStatus({
+            currentRunStatus: run.status as WorkflowRunStatus,
+            stopReason,
+            nodeStatuses: finalNodes.map((n) => n.status),
+          });
+          if (finalStatus) {
+            await tx.workflowRun.update({
+              where: { id: run.id },
+              data: { status: finalStatus, completedAt: now },
+            });
+            events.push({
+              type: `run.${finalStatus.toLowerCase()}`,
+              payload: { reason: stopReason, errorCode: 'APPROVAL_EXPIRED' },
+            });
+          }
+        }
+
+        await appendExecutionEvents(tx, candidate.workspace_id, run.id, events);
+        return true;
+      });
+
+      if (didExpire) {
+        expiredCount += 1;
+        this.logger.info(
+          { event: 'approval_expired', approvalId: candidate.id, runId: candidate.run_id },
+          'Expired overdue human approval and halted dependent action',
+        );
+      }
+    }
+
+    return expiredCount;
   }
 
   /**
