@@ -859,8 +859,27 @@ describe('Phase 8 Connector Authorization & Exact-Action Live-Write Guards (inte
   it('executes controlled-transport live write end-to-end with distinct audit lifecycle and zero real network calls', async () => {
     const logger = createLogger({ service: 'p8-live-spy', level: 'silent' });
     const capturedLive: SafeHttpRequestOptions[] = [];
+    let activeRunId = '';
+    let preTransportEffectStatus: string | null = null;
+    const preTransportAuditActions = new Set<string>();
     const liveTransportSpy = async (opts: SafeHttpRequestOptions): Promise<SafeHttpResponse> => {
       capturedLive.push(opts);
+      // Prove causal boundary at transport-submission time:
+      // Phase 1 TX (effect IN_FLIGHT, authorization_accepted, intent_created) and
+      // pre-transport submission (effect.submitted) MUST be durable BEFORE send,
+      // while effect.confirmed MUST NOT exist yet.
+      const midEffect = await prisma.effect.findFirstOrThrow({
+        where: { workspaceId, runId: activeRunId },
+      });
+      preTransportEffectStatus = midEffect.status;
+      const midAudits = await prisma.auditEvent.findMany({
+        where: { workspaceId },
+      });
+      for (const row of midAudits) {
+        if ((row.metadata as { runId?: string } | null)?.runId === activeRunId) {
+          preTransportAuditActions.add(row.action);
+        }
+      }
       return {
         status: 201,
         headers: { 'content-type': 'application/json' },
@@ -895,6 +914,7 @@ describe('Phase 8 Connector Authorization & Exact-Action Live-Write Guards (inte
 
     const def = makeGovernedDef(liveCredId, 'Controlled live write verified');
     const run = await seedGovernedActionReadyRun(workspaceId, def);
+    activeRunId = run.runId;
     const built = buildNormalizedActionProposal({
       workspaceId,
       runId: run.runId,
@@ -954,20 +974,132 @@ describe('Phase 8 Connector Authorization & Exact-Action Live-Write Guards (inte
     });
     expect(eff.status).toBe('CONFIRMED');
     expect(eff.transportMode).toBe('live');
+    expect(eff.approvalDigest).toBe(built.digest);
 
+    // Pre-transport boundary assertions captured inside liveTransportSpy
+    expect(preTransportEffectStatus).toBe('IN_FLIGHT');
+    expect(preTransportAuditActions).toEqual(
+      new Set(['effect.authorization_accepted', 'effect.intent_created', 'effect.submitted']),
+    );
+
+    // Approval consumption & binding persisted durably
+    const consumedAppr = await prisma.approval.findUniqueOrThrow({ where: { id: appr.id } });
+    expect(consumedAppr.consumedAt).not.toBeNull();
+    expect(consumedAppr.consumedEffectKey).toBe(eff.logicalEffectKey);
+
+    // Audit rows: do NOT assume intra-transaction ordering by createdAt.
+    // The DDL default (CURRENT_TIMESTAMP) returns PostgreSQL's transaction-start
+    // timestamp, while Prisma 7 evaluates @default(now()) client-side at
+    // millisecond resolution — either way, two back-to-back creates inside
+    // Phase 1 TX can tie on createdAt and return in arbitrary scan order.
+    // Verify exact inventory, resource/digest/effect linkage, and causal
+    // cross-transaction boundaries (paired with liveTransportSpy & ExecutionEvent.seq).
     const auditRows = await prisma.auditEvent.findMany({
       where: { workspaceId },
-      orderBy: { createdAt: 'asc' },
     });
-    const runActions = auditRows
-      .filter((r) => (r.metadata as { runId?: string } | null)?.runId === run.runId)
-      .map((r) => r.action);
-    expect(runActions).toEqual([
-      'effect.authorization_accepted',
-      'effect.intent_created',
-      'effect.submitted',
-      'effect.confirmed',
-    ]);
+    const runAuditRows = auditRows.filter(
+      (r) => (r.metadata as { runId?: string } | null)?.runId === run.runId,
+    );
+    expect(runAuditRows).toHaveLength(4);
+
+    const byAction = new Map<string, typeof runAuditRows>();
+    for (const row of runAuditRows) {
+      const group = byAction.get(row.action) ?? [];
+      group.push(row);
+      byAction.set(row.action, group);
+    }
+    expect(byAction.get('effect.authorization_accepted')).toHaveLength(1);
+    expect(byAction.get('effect.intent_created')).toHaveLength(1);
+    expect(byAction.get('effect.submitted')).toHaveLength(1);
+    expect(byAction.get('effect.confirmed')).toHaveLength(1);
+
+    const authAccepted = byAction.get('effect.authorization_accepted')![0]!;
+    const intentCreated = byAction.get('effect.intent_created')![0]!;
+    const submitted = byAction.get('effect.submitted')![0]!;
+    const confirmed = byAction.get('effect.confirmed')![0]!;
+
+    expect(authAccepted.resourceType).toBe('approval');
+    expect(authAccepted.resourceId).toBe(appr.id);
+    expect(authAccepted.metadata).toMatchObject({
+      runId: run.runId,
+      effectId: eff.id,
+      logicalEffectKey: eff.logicalEffectKey,
+      proposalDigest: built.digest,
+      transportMode: 'live',
+    });
+
+    expect(intentCreated.resourceType).toBe('effect');
+    expect(intentCreated.resourceId).toBe(eff.id);
+    expect(intentCreated.metadata).toMatchObject({
+      runId: run.runId,
+      nodeId: 'act',
+      approvalId: appr.id,
+      logicalEffectKey: eff.logicalEffectKey,
+      connectorKind: 'github',
+      action: 'github:addComment',
+      transportMode: 'live',
+    });
+
+    expect(submitted.resourceType).toBe('effect');
+    expect(submitted.resourceId).toBe(eff.id);
+    expect(submitted.metadata).toMatchObject({
+      runId: run.runId,
+      nodeId: 'act',
+      approvalId: appr.id,
+      logicalEffectKey: eff.logicalEffectKey,
+      connectorKind: 'github',
+      action: 'github:addComment',
+      transportMode: 'live',
+    });
+
+    expect(confirmed.resourceType).toBe('effect');
+    expect(confirmed.resourceId).toBe(eff.id);
+    expect(confirmed.metadata).toMatchObject({
+      runId: run.runId,
+      nodeId: 'act',
+      externalRef: eff.externalRef,
+    });
+
+    // Both Phase 1 TX audit events must precede or tie the post-commit submitted
+    // event, which must precede or tie the Phase 3 confirmed event.
+    expect(authAccepted.createdAt.getTime()).toBeLessThanOrEqual(submitted.createdAt.getTime());
+    expect(intentCreated.createdAt.getTime()).toBeLessThanOrEqual(submitted.createdAt.getTime());
+    expect(submitted.createdAt.getTime()).toBeLessThanOrEqual(confirmed.createdAt.getTime());
+
+    // Durable causal ordering verified strictly via monotonic ExecutionEvent.seq
+    const execEvents = await prisma.executionEvent.findMany({
+      where: { workspaceId, runId: run.runId },
+      orderBy: { seq: 'asc' },
+    });
+    for (let i = 1; i < execEvents.length; i += 1) {
+      expect(execEvents[i]!.seq).toBe(execEvents[i - 1]!.seq + 1);
+    }
+    const seqIndex = (type: string) => execEvents.findIndex((e) => e.type === type);
+    const idxClaimed = seqIndex('node.claimed');
+    const idxIntent = seqIndex('effect.intent_recorded');
+    const idxInFlight = seqIndex('effect.in_flight');
+    const idxConfirmed = seqIndex('effect.confirmed');
+    const idxSucceeded = seqIndex('node.succeeded');
+    expect(idxClaimed).toBeGreaterThanOrEqual(0);
+    expect(idxIntent).toBeGreaterThan(idxClaimed);
+    expect(idxInFlight).toBeGreaterThan(idxIntent);
+    expect(idxConfirmed).toBeGreaterThan(idxInFlight);
+    expect(idxSucceeded).toBeGreaterThan(idxConfirmed);
+
+    expect(execEvents[idxIntent]!.payload).toMatchObject({
+      effectId: eff.id,
+      approvalId: appr.id,
+      logicalEffectKey: eff.logicalEffectKey,
+    });
+    expect(execEvents[idxInFlight]!.payload).toMatchObject({
+      effectId: eff.id,
+      approvalId: appr.id,
+      logicalEffectKey: eff.logicalEffectKey,
+    });
+    expect(execEvents[idxConfirmed]!.payload).toMatchObject({
+      effectId: eff.id,
+      externalRef: eff.externalRef,
+    });
   });
 
   it('governs all 7 mutation connector types with exact payloads and strips forbidden HTTP auth headers', async () => {

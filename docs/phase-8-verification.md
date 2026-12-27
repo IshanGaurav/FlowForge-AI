@@ -174,3 +174,61 @@ _(Earlier Phase 8 implementation fixes preserved: double `api/v1` controller pre
 - `audit_events` is append-only via application APIs; cryptographic tamper-proof WORM storage is not claimed.
 - Nondeterministic LLM outputs and real external API responses cannot be deterministically replayed from historical runs.
 - Live GitHub/Slack/LLM credentials remain optional and unverified in automated CI.
+
+---
+
+## 10. Phase 8.1 — CI #8 Failure Remediation
+
+**Baseline Commit:** `7ab5244` (`main`)
+**CI Failure:** `apps/worker/src/__tests__/phase8-connector-authorization.integration.test.ts:965` (`executes controlled-transport live write end-to-end with distinct audit lifecycle and zero real network calls`; 22/23 integration files and 66/67 tests passed).
+
+### Root Cause
+
+The test queried `prisma.auditEvent.findMany({ where: { workspaceId }, orderBy: { createdAt: 'asc' } })` and asserted exact array order `['effect.authorization_accepted', 'effect.intent_created', 'effect.submitted', 'effect.confirmed']`. Both `effect.authorization_accepted` and `effect.intent_created` are inserted inside the **same** Phase 1 PostgreSQL transaction (`apps/worker/src/workflow-processor.ts`).
+
+Empirical probe confirmed both timestamp mechanisms:
+
+- The PostgreSQL DDL default (`CURRENT_TIMESTAMP` / `now()`) returns the constant transaction-start timestamp across statements (`2026-12-27 12:51:03.686296+00` before and after a 15ms sleep inside a rolled-back transaction).
+- Prisma 7 (`@prisma/adapter-pg`) supplies `@default(now())` client-side at millisecond resolution (`r1=12:51:03.810Z`, `r2=12:51:03.842Z`, `diffMs=32` inside the same transaction).
+
+On fast Linux CI runners, both back-to-back `tx.auditEvent.create()` calls land in the same millisecond (tied `created_at`), and without an ordering guarantee PostgreSQL returns tied rows in arbitrary scan order (yielding `effect.intent_created` before `effect.authorization_accepted`). On slower local runs, they can differ by a couple of milliseconds.
+
+### Security & Codebase Audit
+
+- No authorization, approval-consumption, credential-version, fencing, effect-ledger, or crash-recovery defect exists.
+- Other tests (`multitenancy-rbac-workflows.integration.test.ts`, `phase8-approvals-governance.integration.test.ts`) use set/membership/count assertions rather than intra-transaction timestamp ordering.
+- Production `AuditService.listEvents` uses `orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]` strictly for deterministic cursor pagination, not intra-transaction causal proof.
+- No database migration was needed.
+
+### Deterministic Remediation
+
+Updated `apps/worker/src/__tests__/phase8-connector-authorization.integration.test.ts`:
+
+- Inside `liveTransportSpy` (at transport-submission time), asserts `Effect.status === 'IN_FLIGHT'` and that `effect.authorization_accepted`, `effect.intent_created`, and `effect.submitted` are already durably persisted while `effect.confirmed` is not yet persisted.
+- Asserts exact post-completion audit inventory (`4` rows total, exactly `1` occurrence each), exact `resourceType`/`resourceId`, `proposalDigest`, `logicalEffectKey`, `approvalId`, `runId`, and `externalRef` linkage.
+- Asserts durable approval consumption (`consumedAt !== null`, `consumedEffectKey === eff.logicalEffectKey`, `eff.approvalDigest === built.digest`).
+- Replaces intra-transaction `createdAt` ordering with non-decreasing cross-transaction timestamp checks (`authAccepted <= submitted`, `intentCreated <= submitted`, `submitted <= confirmed`).
+- Asserts strict durable causal ordering via monotonic `ExecutionEvent.seq` (`node.claimed` < `effect.intent_recorded` < `effect.in_flight` < `effect.confirmed` < `node.succeeded`) with matching payloads.
+
+### Phase 8.1 Verification Results
+
+| Command                                                               | Result                                                                                                                                                                                                | Exit Code |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `phase8-connector-authorization.integration.test.ts` (x5 consecutive) | **5/5 runs passed** (`6/6` tests each: `4355ms`, `4267ms`, `4232ms`, `4468ms`, `4348ms`)                                                                                                              | `0`       |
+| `pnpm install --frozen-lockfile`                                      | Supply-chain checks passed; lockfile up to date                                                                                                                                                       | `0`       |
+| `pnpm security:secrets`                                               | 335 tracked files, working tree (`2.40 MB`), staged index (`0` blobs), 8 commits (`2.73 MB`) — `0` leaks                                                                                              | `0`       |
+| `pnpm audit`                                                          | `No known vulnerabilities found`                                                                                                                                                                      | `0`       |
+| `pnpm db:generate`                                                    | Prisma Client `7.10.1` generated                                                                                                                                                                      | `0`       |
+| `pnpm db:migrate:status`                                              | `8 migrations found`; `Database schema is up to date!`                                                                                                                                                | `0`       |
+| `pnpm infra:health`                                                   | `flowforge-postgres` (`postgres:17.12-alpine`) & `flowforge-valkey` (`valkey/valkey:8.1.13-alpine`) healthy                                                                                           | `0`       |
+| `pnpm queue:smoke`                                                    | BullMQ/Valkey round-trip verified (`178ms`)                                                                                                                                                           | `0`       |
+| `pnpm check`                                                          | Prettier, ESLint, `typecheck`, **25/25 unit files (100/100 unit tests)**                                                                                                                              | `0`       |
+| `pnpm build`                                                          | All 7 packages + 4 apps (`api`, `web`, `worker`, `scheduler`) built cleanly                                                                                                                           | `0`       |
+| `pnpm test:integration`                                               | **Uninterrupted: 23/23 integration files (67/67 integration tests)** (`198.36s`)                                                                                                                      | `0`       |
+| `pnpm test:crash-experiment`                                          | `pid=22016`, `recoveryDurationMs=2348`, `staleCommitRejected=true`                                                                                                                                    | `0`       |
+| `pnpm test:effect-crash-experiment`                                   | Exp A: `1`/`1`/`1518ms`/`CONFIRMED`/`SUCCEEDED`; Exp B: `1`/`1`/`1406ms`/`NEEDS_REVIEW`; both `staleCommitRejected=true`                                                                              | `0`       |
+| `pnpm test:agent-crash-experiment`                                    | A: `4759ms` (`6` steps); B: `4463ms` (`6` steps); C: `4550ms` (`7` steps, `unknownReservationsReconciled=1`); all `staleCommitRejected=true`                                                          | `0`       |
+| `pnpm test:approval-crash-experiment`                                 | D1/D2: `pause=2324ms`, `resume=2480ms`, `leaseHeldWhilePaused=false`, `effectCount=1`, `duplicateDispatchSkipped=true`; D3: `pid=14996`, `recovery=267ms`, `NEEDS_REVIEW`, `staleCommitRejected=true` | `0`       |
+| `pnpm eval:agent`                                                     | 30 cases, `96.0%` mock accuracy (`24/25`), Macro F1 `96.4%`, schema `27/27`, tool violations `0/30`                                                                                                   | `0`       |
+| `pnpm test:e2e`                                                       | **4/4 Playwright E2E specs passed** (`1.1m`: Phases 5, 6, 7, 8)                                                                                                                                       | `0`       |
+| `git diff --check`                                                    | Clean (no whitespace or conflict markers)                                                                                                                                                             | `0`       |
