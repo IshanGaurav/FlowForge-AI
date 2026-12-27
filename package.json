@@ -22,6 +22,8 @@
     "test:e2e": "playwright test",
     "test:crash-experiment": "vitest run --config vitest.integration.config.ts apps/worker/src/__tests__/worker-crash-recovery.integration.test.ts",
     "test:effect-crash-experiment": "vitest run --config vitest.integration.config.ts apps/worker/src/__tests__/external-effect-crash-recovery.integration.test.ts",
+    "test:agent-crash-experiment": "vitest run --config vitest.integration.config.ts apps/worker/src/__tests__/agent-crash-recovery.integration.test.ts",
+    "eval:agent": "pnpm --filter @flowforge/agent eval",
     "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",

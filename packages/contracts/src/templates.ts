@@ -4,7 +4,7 @@ export interface WorkflowTemplate {
   readonly id: string;
   readonly name: string;
   readonly description: string;
-  readonly category: 'github-ops' | 'reporting';
+  readonly category: 'github-ops' | 'reporting' | 'agentic-ai';
   readonly fixtureOnlyNotice: string;
   readonly requiredCredentialTypes: readonly string[];
   readonly definition: WorkflowDefinition;
@@ -254,6 +254,159 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
         { from: 'join_reports', to: 'format_report', port: 'default' },
         { from: 'format_report', to: 'notify_slack', port: 'default' },
         { from: 'notify_slack', to: 'report_out', port: 'default' },
+      ],
+    },
+  },
+  {
+    id: 'ai-github-issue-triage',
+    name: 'AI GitHub Issue Triage Proposal (Mock-Ready)',
+    description:
+      'Manual trigger -> bounded AI Agent with read-only MCP tools (search_issues, get_issue) -> structured triage proposal -> conditional routing -> proposal output. Never performs live writes.',
+    category: 'agentic-ai',
+    fixtureOnlyNotice:
+      'Uses deterministic MOCK provider by default (INR 0, clearly labeled mock). Switch to Gemini/Groq/Ollama only after explicitly enabling zero-cost provider policies. Proposed actions remain read-only proposals until Phase 8 approval.',
+    requiredCredentialTypes: [],
+    definition: {
+      schemaVersion: 1,
+      nodes: [
+        {
+          id: 'start',
+          type: 'manualTrigger',
+          label: 'Start Issue Triage',
+          config: { description: 'Provide { repository, issueNumber, title, body } as run input.' },
+        },
+        {
+          id: 'triage_agent',
+          type: 'aiAgent',
+          label: 'AI Triage Agent',
+          config: {
+            provider: 'mock',
+            model: 'flowforge-mock-triage-v1',
+            instructions:
+              'Classify the incoming engineering issue, fetch related context via read-only MCP tools, and return a validated triage proposal JSON. Never execute or propose destructive actions.',
+            maxSteps: 4,
+            maxToolCalls: 2,
+            maxTokens: 4000,
+            outputSchema: 'issue_triage',
+            mcpServer: 'flowforge-ops',
+            allowedTools: ['search_issues', 'get_issue'],
+          },
+        },
+        {
+          id: 'check_inconclusive',
+          type: 'condition',
+          label: 'Sufficient Info?',
+          config: { field: 'prev.inconclusive', operator: 'equals', value: false },
+        },
+        {
+          id: 'ready_proposal',
+          type: 'transform',
+          label: 'Format Triage Proposal',
+          config: {
+            fields: {
+              status: 'proposal_ready',
+              category: '$nodes.triage_agent.category',
+              severity: '$nodes.triage_agent.severity',
+              summary: '$nodes.triage_agent.summary',
+              requiresHumanApproval: true,
+            },
+          },
+        },
+        {
+          id: 'needs_info',
+          type: 'transform',
+          label: 'Flag Needs More Info',
+          config: {
+            fields: {
+              status: 'insufficient_info',
+              category: '$nodes.triage_agent.category',
+              summary: '$nodes.triage_agent.summary',
+              requiresHumanApproval: true,
+            },
+          },
+        },
+        {
+          id: 'join_result',
+          type: 'join',
+          label: 'Merge Proposal',
+          config: { strategy: 'waitForAllActive' },
+        },
+        {
+          id: 'proposal_output',
+          type: 'output',
+          label: 'Triage Proposal Output',
+          config: { label: 'ai-triage-proposal' },
+        },
+      ],
+      edges: [
+        { from: 'start', to: 'triage_agent', port: 'default' },
+        { from: 'triage_agent', to: 'check_inconclusive', port: 'default' },
+        { from: 'check_inconclusive', to: 'ready_proposal', port: 'true' },
+        { from: 'check_inconclusive', to: 'needs_info', port: 'false' },
+        { from: 'ready_proposal', to: 'join_result', port: 'default' },
+        { from: 'needs_info', to: 'join_result', port: 'default' },
+        { from: 'join_result', to: 'proposal_output', port: 'default' },
+      ],
+    },
+  },
+  {
+    id: 'ai-engineering-status-report',
+    name: 'AI Engineering Status Report (Mock-Ready)',
+    description:
+      'Manual trigger -> bounded AI Agent querying read-only MCP tools (search_issues, list_pull_requests, get_check_status) -> structured engineering status report.',
+    category: 'agentic-ai',
+    fixtureOnlyNotice:
+      'Uses deterministic MOCK provider by default (INR 0, clearly labeled mock) backed by FlowForge read-only MCP fixture tools.',
+    requiredCredentialTypes: [],
+    definition: {
+      schemaVersion: 1,
+      nodes: [
+        {
+          id: 'start',
+          type: 'manualTrigger',
+          label: 'Generate Status Report',
+          config: { description: 'Provide { repository, ref } as run input.' },
+        },
+        {
+          id: 'report_agent',
+          type: 'aiAgent',
+          label: 'AI Status Report Agent',
+          config: {
+            provider: 'mock',
+            model: 'flowforge-mock-report-v1',
+            instructions:
+              'Gather open issues, open pull requests, and CI check status using read-only MCP tools and synthesize a concise engineering status report.',
+            maxSteps: 5,
+            maxToolCalls: 3,
+            maxTokens: 5000,
+            outputSchema: 'engineering_report',
+            mcpServer: 'flowforge-ops',
+            allowedTools: ['search_issues', 'list_pull_requests', 'get_check_status'],
+          },
+        },
+        {
+          id: 'format_report',
+          type: 'transform',
+          label: 'Package Report',
+          config: {
+            fields: {
+              headline: '$nodes.report_agent.headline',
+              overallStatus: '$nodes.report_agent.overallStatus',
+              summary: '$nodes.report_agent.summary',
+            },
+          },
+        },
+        {
+          id: 'report_output',
+          type: 'output',
+          label: 'Engineering Report Output',
+          config: { label: 'ai-engineering-report' },
+        },
+      ],
+      edges: [
+        { from: 'start', to: 'report_agent', port: 'default' },
+        { from: 'report_agent', to: 'format_report', port: 'default' },
+        { from: 'format_report', to: 'report_output', port: 'default' },
       ],
     },
   },

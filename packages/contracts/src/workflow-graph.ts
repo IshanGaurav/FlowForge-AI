@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { NodeTypeSchema } from './enums';
 import { NodeIdSchema } from './identifiers';
+import { AgentOutputSchemaIdSchema, AiProviderNameSchema, MCP_OPS_SERVER_ID } from './agent';
 import type { NodeType } from './enums';
 
 export const WORKFLOW_SCHEMA_VERSION = 1 as const;
@@ -21,17 +22,18 @@ export type NodeExecutionPolicy =
   | 'trigger_event'
   | 'live_read_connector'
   | 'fixture_write_connector'
-  | 'pending_phase7'
+  | 'ai_agent'
   | 'pending_phase8';
 
 /**
- * Node registry metadata aligned with Phase 1 Section 5 & Phase 6 policies.
+ * Node registry metadata aligned with Phase 1 Section 5 & Phase 6/7 policies.
  * - Deterministic nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`) execute directly.
  * - Event triggers (`webhookTrigger`, `scheduleTrigger`) execute via verified trigger contexts.
  * - Read connectors (`githubRead`, `httpRequest` GET) support authorized live & fixture transports.
  * - Write connectors (`githubAction`, `slackNotify`, `httpRequest` write) require the durable external
  *   effect ledger; fixture writes run in fixture mode while live writes remain gated until Phase 8.
- * - `aiAgent` (Phase 7) and `humanApproval` (Phase 8) remain non-executable.
+ * - `aiAgent` (Phase 7) executes via bounded durable agent loop with atomic quotas and read-only MCP tools.
+ * - `humanApproval` (Phase 8) remains non-executable.
  */
 export interface NodeRegistryEntry {
   readonly type: NodeType;
@@ -263,15 +265,23 @@ export const NODE_REGISTRY_SPEC: Readonly<Record<NodeType, NodeRegistryEntry>> =
     allowedOutputPorts: ['default'],
     minInboundEdges: 1,
     maxInboundEdges: null,
-    executableInCurrentPhase: false,
-    executionPolicy: 'pending_phase7',
+    executableInCurrentPhase: true,
+    executionPolicy: 'ai_agent',
     configSchema: z
       .object({
-        provider: z.enum(['gemini', 'groq', 'ollama', 'mock']).default('mock'),
+        provider: AiProviderNameSchema.default('mock'),
         model: z.string().min(1).max(120),
         instructions: z.string().min(1).max(4000),
         maxSteps: z.number().int().min(1).max(10).default(3),
         allowedTools: z.array(z.string().min(1).max(80)).max(20).default([]),
+        outputSchema: AgentOutputSchemaIdSchema.optional(),
+        maxToolCalls: z.number().int().min(0).max(10).optional(),
+        maxTokens: z.number().int().min(200).max(64_000).optional(),
+        credentialRef: z.string().trim().min(1).max(128).optional(),
+        fallbackProvider: AiProviderNameSchema.optional(),
+        fallbackModel: z.string().trim().min(1).max(128).optional(),
+        mcpServer: z.literal(MCP_OPS_SERVER_ID).optional(),
+        mockScenario: z.string().trim().max(64).optional(),
         ...BaseNodeConfigCommon,
       })
       .strict(),
@@ -365,6 +375,7 @@ export const EXECUTABLE_NODE_TYPES: readonly NodeType[] = [
   'githubAction',
   'httpRequest',
   'slackNotify',
+  'aiAgent',
   'output',
 ];
 

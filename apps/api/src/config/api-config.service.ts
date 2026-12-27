@@ -154,4 +154,48 @@ export class ApiConfigService {
   get webhookRateLimitMaxPerMin(): number {
     return this.config.webhookRateLimitMaxPerMin;
   }
+
+  get aiHostedProvidersEnabled(): boolean {
+    return this.config.aiHostedProvidersEnabled;
+  }
+
+  get ollamaEnabled(): boolean {
+    return this.config.ollamaEnabled;
+  }
+
+  get ollamaBaseUrl(): string {
+    return this.config.ollamaBaseUrl;
+  }
+
+  get aiGlobalMaxRequestsPerHour(): number {
+    return this.config.aiGlobalMaxRequestsPerHour;
+  }
+
+  get aiGlobalMaxTokensPerHour(): number {
+    return this.config.aiGlobalMaxTokensPerHour;
+  }
+
+  get aiDefaultWorkspaceMaxRequestsPerHour(): number {
+    return this.config.aiDefaultWorkspaceMaxRequestsPerHour;
+  }
+
+  get aiDefaultWorkspaceMaxTokensPerHour(): number {
+    return this.config.aiDefaultWorkspaceMaxTokensPerHour;
+  }
+
+  get aiDefaultAgentMaxTokens(): number {
+    return this.config.aiDefaultAgentMaxTokens;
+  }
+
+  get aiDefaultCallTimeoutMs(): number {
+    return this.config.aiDefaultCallTimeoutMs;
+  }
+
+  get aiDefaultTotalTimeoutMs(): number {
+    return this.config.aiDefaultTotalTimeoutMs;
+  }
+
+  get mcpServerEnabled(): boolean {
+    return this.config.mcpServerEnabled;
+  }
 }

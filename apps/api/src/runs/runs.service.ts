@@ -33,6 +33,8 @@ import {
   type WorkflowRunDetail,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
+  type AgentStepSummary,
+  type AiProviderName,
 } from '@flowforge/contracts';
 import {
   CredentialCipher,
@@ -354,6 +356,87 @@ export class RunsService {
           message: `LIVE_WRITE_APPROVAL_REQUIRED: Node "${node.id}" (${node.type}) requires a fixture credential or Phase 8 approval policy before executing side effects.`,
           details: [{ field: 'nodeType', issue: 'LIVE_WRITE_APPROVAL_REQUIRED' }],
         });
+      }
+
+      if (node.type === 'aiAgent') {
+        const provider = (
+          typeof cfg.provider === 'string' ? cfg.provider : 'mock'
+        ) as AiProviderName;
+        if (provider === 'ollama' && !this.config.ollamaEnabled) {
+          throw new UnprocessableEntityException({
+            message: `AI_PROVIDER_DISABLED_BY_SERVER: Local Ollama provider on node "${node.id}" is disabled (OLLAMA_ENABLED=false).`,
+            details: [{ field: 'provider', issue: 'AI_PROVIDER_DISABLED_BY_SERVER' }],
+          });
+        }
+        if (
+          (provider === 'gemini' || provider === 'groq') &&
+          !this.config.aiHostedProvidersEnabled
+        ) {
+          throw new UnprocessableEntityException({
+            message: `AI_PROVIDER_DISABLED_BY_SERVER: Hosted provider "${provider}" on node "${node.id}" is disabled under zero-cost default policy (AI_HOSTED_PROVIDERS_ENABLED=false).`,
+            details: [{ field: 'provider', issue: 'AI_PROVIDER_DISABLED_BY_SERVER' }],
+          });
+        }
+        const wsPolicy = await tx.workspaceAiPolicy.findUnique({
+          where: { workspaceId: params.workspaceId },
+          select: {
+            enabledProviders: true,
+            allowHostedProviders: true,
+            allowLocalOllama: true,
+          },
+        });
+        const enabledProviders = wsPolicy?.enabledProviders ?? ['mock'];
+        if (!enabledProviders.includes(provider)) {
+          throw new UnprocessableEntityException({
+            message: `AI_PROVIDER_DISABLED_BY_WORKSPACE: Provider "${provider}" on node "${node.id}" is not enabled in workspace AI policy.`,
+            details: [{ field: 'provider', issue: 'AI_PROVIDER_DISABLED_BY_WORKSPACE' }],
+          });
+        }
+        if ((provider === 'gemini' || provider === 'groq') && !wsPolicy?.allowHostedProviders) {
+          throw new UnprocessableEntityException({
+            message: `AI_PROVIDER_DISABLED_BY_WORKSPACE: Hosted provider "${provider}" requires explicit workspace owner opt-in.`,
+            details: [{ field: 'provider', issue: 'AI_PROVIDER_DISABLED_BY_WORKSPACE' }],
+          });
+        }
+        if (provider === 'ollama' && !wsPolicy?.allowLocalOllama) {
+          throw new UnprocessableEntityException({
+            message: `AI_PROVIDER_DISABLED_BY_WORKSPACE: Local Ollama requires explicit workspace owner opt-in.`,
+            details: [{ field: 'provider', issue: 'AI_PROVIDER_DISABLED_BY_WORKSPACE' }],
+          });
+        }
+        const fallbackProvider =
+          typeof cfg.fallbackProvider === 'string' && cfg.fallbackProvider.trim().length > 0
+            ? (cfg.fallbackProvider.trim() as AiProviderName)
+            : null;
+        if (fallbackProvider) {
+          if (provider !== 'mock' && fallbackProvider === 'mock') {
+            throw new UnprocessableEntityException({
+              message: `POLICY_BLOCKED: Silent fallback from real provider "${provider}" to "mock" is forbidden.`,
+              details: [{ field: 'fallbackProvider', issue: 'POLICY_BLOCKED' }],
+            });
+          }
+          if (fallbackProvider === 'ollama' && !this.config.ollamaEnabled) {
+            throw new UnprocessableEntityException({
+              message: `AI_PROVIDER_DISABLED_BY_SERVER: Fallback provider "ollama" is disabled.`,
+              details: [{ field: 'fallbackProvider', issue: 'AI_PROVIDER_DISABLED_BY_SERVER' }],
+            });
+          }
+          if (
+            (fallbackProvider === 'gemini' || fallbackProvider === 'groq') &&
+            !this.config.aiHostedProvidersEnabled
+          ) {
+            throw new UnprocessableEntityException({
+              message: `AI_PROVIDER_DISABLED_BY_SERVER: Fallback provider "${fallbackProvider}" is disabled.`,
+              details: [{ field: 'fallbackProvider', issue: 'AI_PROVIDER_DISABLED_BY_SERVER' }],
+            });
+          }
+          if (!enabledProviders.includes(fallbackProvider)) {
+            throw new UnprocessableEntityException({
+              message: `AI_PROVIDER_DISABLED_BY_WORKSPACE: Fallback provider "${fallbackProvider}" is not enabled in workspace AI policy.`,
+              details: [{ field: 'fallbackProvider', issue: 'AI_PROVIDER_DISABLED_BY_WORKSPACE' }],
+            });
+          }
+        }
       }
     }
 
@@ -791,6 +874,9 @@ export class RunsService {
         effects: {
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         },
+        agentSteps: {
+          orderBy: [{ nodeRunId: 'asc' }, { stepIndex: 'asc' }],
+        },
       },
     });
 
@@ -855,6 +941,32 @@ export class RunsService {
         ? WorkflowLayoutSchema.safeParse(row.workflowVersion.layout)
         : null;
 
+    const agentSteps: AgentStepSummary[] = row.agentSteps.map((step) => ({
+      id: step.id,
+      nodeRunId: step.nodeRunId,
+      stepIndex: step.stepIndex,
+      kind: step.kind,
+      status: step.status,
+      provider: step.provider,
+      model: step.model,
+      isMock: step.isMock,
+      toolServer: step.toolServer,
+      toolName: step.toolName,
+      logicalCallKey: step.logicalCallKey,
+      fenceToken: step.fenceToken.toString(),
+      sanitizedInput: step.sanitizedInput,
+      sanitizedOutput: step.sanitizedOutput,
+      promptTokens: step.promptTokens,
+      completionTokens: step.completionTokens,
+      totalTokens: step.totalTokens,
+      durationMs: step.durationMs,
+      finishReason: step.finishReason,
+      errorCategory: step.errorCategory,
+      errorMessage: step.errorMessage,
+      startedAt: step.startedAt.toISOString(),
+      completedAt: step.completedAt ? step.completedAt.toISOString() : null,
+    }));
+
     return {
       ...toRunSummary(row),
       input: safeInput,
@@ -863,6 +975,7 @@ export class RunsService {
       nodeRuns,
       edgeRuns,
       effects: row.effects.map(toEffectSummary),
+      agentSteps,
     };
   }
 

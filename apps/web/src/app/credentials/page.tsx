@@ -31,6 +31,8 @@ const CREDENTIAL_TYPE_LABELS: Readonly<Record<CredentialType, string>> = {
   SLACK_WEBHOOK: 'Slack Incoming Webhook',
   HTTP_BEARER: 'HTTP Bearer Token',
   HTTP_API_KEY: 'HTTP API Key Header',
+  GEMINI_API_KEY: 'Google Gemini API Key (Optional)',
+  GROQ_API_KEY: 'Groq API Key (Optional)',
 };
 
 const ALL_CREDENTIAL_TYPES = Object.keys(CREDENTIAL_TYPE_LABELS) as CredentialType[];
@@ -67,6 +69,11 @@ function buildSecretPayload(
       return {
         headerName: fields.headerName?.trim() || 'X-API-Key',
         headerValue: fields.headerValue ?? '',
+      };
+    case 'GEMINI_API_KEY':
+    case 'GROQ_API_KEY':
+      return {
+        apiKey: fields.apiKey?.trim() ?? '',
       };
   }
 }
@@ -381,6 +388,31 @@ export default function CredentialsPage() {
                 placeholder="API key value"
               />
             </div>
+          </div>
+        );
+      case 'GEMINI_API_KEY':
+      case 'GROQ_API_KEY':
+        return (
+          <div className="space-y-1.5">
+            <Label htmlFor={`${type}-key`}>
+              {type === 'GEMINI_API_KEY'
+                ? 'Gemini API Key (Write-Only)'
+                : 'Groq API Key (Write-Only)'}
+            </Label>
+            <Input
+              id={`${type}-key`}
+              type="password"
+              autoComplete="off"
+              required
+              value={values.apiKey ?? ''}
+              onChange={(e) => onChange('apiKey', e.target.value)}
+              placeholder={type === 'GEMINI_API_KEY' ? 'AIza...' : 'gsk_...'}
+            />
+            <p className="text-[11px] text-[#94a3b8]">
+              {type === 'GEMINI_API_KEY'
+                ? 'Optional free-tier key. Consumer Gemini subscriptions do not grant API credits; free-tier inputs may be reviewed outside EEA/UK/CH.'
+                : 'Optional free-tier key. Hosted providers remain disabled until opted in by both server and workspace AI policy.'}
+            </p>
           </div>
         );
     }

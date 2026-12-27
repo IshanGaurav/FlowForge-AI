@@ -280,7 +280,7 @@ describe('Phase 5: Layout Separation, Dashboard Rollups & Live SSE Streaming (in
       SSE_POLL_INTERVAL_MS: '100',
       SSE_HEARTBEAT_INTERVAL_MS: '5000',
       SSE_REAUTH_INTERVAL_MS: '200',
-      SSE_MAX_LIFETIME_MS: '15000',
+      SSE_MAX_LIFETIME_MS: '60000',
       SSE_MAX_CONCURRENT_PER_USER: '2',
       SSE_BATCH_SIZE: '2',
     });

@@ -14,3 +14,4 @@ export * from './triggers';
 export * from './templates';
 export * from './runs';
 export * from './dashboard';
+export * from './agent';

@@ -12,6 +12,7 @@
     "smoke": "tsx src/smoke-cli.ts"
   },
   "dependencies": {
+    "@flowforge/agent": "workspace:*",
     "@flowforge/connectors": "workspace:*",
     "@flowforge/contracts": "workspace:*",
     "@flowforge/database": "workspace:*",

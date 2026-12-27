@@ -4,7 +4,10 @@ import { useEffect, useState } from 'react';
 import { Copy, Info, Plus, Trash2 } from 'lucide-react';
 import {
   COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
+  DEFAULT_ALLOWED_MODELS,
+  MCP_TOOL_NAMES,
   NODE_REGISTRY_SPEC,
+  type AiProviderName,
   type CredentialReference,
   type GraphValidationError,
 } from '@flowforge/contracts';
@@ -581,50 +584,192 @@ export function NodeInspector({
             {renderCredentialSelect('slackNotify')}
           </div>
         );
-      case 'aiAgent':
+      case 'aiAgent': {
+        const provider = String(cfg.provider ?? 'mock') as AiProviderName;
+        const selectedTools = Array.isArray(cfg.allowedTools)
+          ? cfg.allowedTools.filter((t): t is string => typeof t === 'string')
+          : [];
+        const modelSuggestions = DEFAULT_ALLOWED_MODELS[provider] ?? [];
+        const toggleTool = (toolName: string) => {
+          const next = selectedTools.includes(toolName)
+            ? selectedTools.filter((t) => t !== toolName)
+            : [...selectedTools, toolName];
+          setConfigField('allowedTools', next);
+        };
         return (
-          <div className="space-y-2.5">
-            <select
-              aria-label="AI provider"
-              disabled={readOnly}
-              value={String(cfg.provider ?? 'mock')}
-              onChange={(e) => setConfigField('provider', e.target.value)}
-              className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
-            >
-              <option value="mock">mock</option>
-              <option value="ollama">ollama</option>
-              <option value="gemini">gemini</option>
-              <option value="groq">groq</option>
-            </select>
-            <Input
-              aria-label="Model name"
-              disabled={readOnly}
-              value={String(cfg.model ?? '')}
-              onChange={(e) => setConfigField('model', e.target.value)}
-              placeholder="model identifier"
-              className="h-8 text-xs font-mono-tech"
-            />
-            <textarea
-              aria-label="Agent instructions"
-              disabled={readOnly}
-              value={String(cfg.instructions ?? '')}
-              onChange={(e) => setConfigField('instructions', e.target.value)}
-              rows={3}
-              placeholder="Instructions..."
-              className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
-            />
-            <Input
-              aria-label="Max steps"
-              disabled={readOnly}
-              type="number"
-              min={1}
-              max={10}
-              value={String(cfg.maxSteps ?? 3)}
-              onChange={(e) => setConfigField('maxSteps', Number(e.target.value) || 1)}
-              className="h-8 text-xs font-mono-tech"
-            />
+          <div className="space-y-3">
+            {provider === 'mock' ? (
+              <div className="rounded-md border border-[#f59e0b]/40 bg-[#f59e0b]/10 p-2 text-[10px] text-[#fde68a]">
+                <strong>MOCK PROVIDER:</strong> Deterministic local execution (INR 0). Clearly
+                labeled as mock in events, DB history, and UI.
+              </div>
+            ) : (
+              <div className="rounded-md border border-[#344158] bg-[#151b26] p-2 text-[10px] text-[#cbd5e1]">
+                Real provider selected (<strong>{provider}</strong>). Must be enabled in both server
+                env and workspace <strong>AI &amp; Quotas</strong> policy. Never falls back silently
+                to mock.
+              </div>
+            )}
+            <div className="space-y-1">
+              <Label htmlFor="agent-provider">LLM Provider</Label>
+              <select
+                id="agent-provider"
+                aria-label="AI provider"
+                disabled={readOnly}
+                value={provider}
+                onChange={(e) => {
+                  const nextProv = e.target.value as AiProviderName;
+                  const defaultModel = DEFAULT_ALLOWED_MODELS[nextProv]?.[0] ?? '';
+                  onUpdateNode(node.id, {
+                    config: {
+                      ...cfg,
+                      provider: nextProv,
+                      ...(defaultModel ? { model: defaultModel } : {}),
+                    },
+                  });
+                }}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="mock">mock (Deterministic Local)</option>
+                <option value="gemini">gemini (Free Tier Optional)</option>
+                <option value="groq">groq (Free Tier Optional)</option>
+                <option value="ollama">ollama (Local Loopback)</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="agent-model">Model Identifier</Label>
+              <Input
+                id="agent-model"
+                aria-label="Model name"
+                list={`agent-models-${node.id}`}
+                disabled={readOnly}
+                value={String(cfg.model ?? '')}
+                onChange={(e) => setConfigField('model', e.target.value)}
+                placeholder={modelSuggestions[0] ?? 'model identifier'}
+                className="h-8 text-xs font-mono-tech"
+              />
+              <datalist id={`agent-models-${node.id}`}>
+                {modelSuggestions.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="agent-schema">Structured Output Schema</Label>
+              <select
+                id="agent-schema"
+                aria-label="Output schema"
+                disabled={readOnly}
+                value={String(cfg.outputSchema ?? 'generic')}
+                onChange={(e) => setConfigField('outputSchema', e.target.value)}
+                className="h-8 w-full rounded-md border border-[#263042] bg-[#0c0f14] px-2 text-xs text-[#eef2f7]"
+              >
+                <option value="issue_triage">issue_triage (Proposal only)</option>
+                <option value="engineering_report">engineering_report</option>
+                <option value="generic">generic</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="agent-instructions">Workflow Instructions</Label>
+              <textarea
+                id="agent-instructions"
+                aria-label="Agent instructions"
+                disabled={readOnly}
+                value={String(cfg.instructions ?? '')}
+                onChange={(e) => setConfigField('instructions', e.target.value)}
+                rows={3}
+                placeholder="Instructions..."
+                className="w-full rounded-md border border-[#263042] bg-[#0c0f14] p-2 text-xs text-[#eef2f7]"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Allowed Read-Only MCP Tools (flowforge-ops)</Label>
+              <div className="space-y-1 rounded-md border border-[#263042] bg-[#0c0f14] p-2">
+                {MCP_TOOL_NAMES.map((tool) => (
+                  <label
+                    key={tool}
+                    className="flex items-center gap-2 font-mono-tech text-[11px] text-[#cbd5e1] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={readOnly}
+                      checked={selectedTools.includes(tool)}
+                      onChange={() => toggleTool(tool)}
+                      className="rounded border-[#344158] bg-[#151b26] accent-[#f59e0b]"
+                    />
+                    <span>{tool}</span>
+                  </label>
+                ))}
+              </div>
+              <p className="text-[10px] text-[#64748b]">
+                External writes are blocked in Phase 7 (LIVE_WRITE_APPROVAL_REQUIRED).
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <Label htmlFor="agent-max-steps">Max Steps (1-10)</Label>
+                <Input
+                  id="agent-max-steps"
+                  aria-label="Max steps"
+                  disabled={readOnly}
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={String(cfg.maxSteps ?? 3)}
+                  onChange={(e) =>
+                    setConfigField(
+                      'maxSteps',
+                      Math.max(1, Math.min(10, Number(e.target.value) || 1)),
+                    )
+                  }
+                  className="h-8 text-xs font-mono-tech"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="agent-max-tools">Max Tool Calls</Label>
+                <Input
+                  id="agent-max-tools"
+                  aria-label="Max tool calls"
+                  disabled={readOnly}
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={String(cfg.maxToolCalls ?? 2)}
+                  onChange={(e) =>
+                    setConfigField(
+                      'maxToolCalls',
+                      Math.max(0, Math.min(10, Number(e.target.value) || 0)),
+                    )
+                  }
+                  className="h-8 text-xs font-mono-tech"
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="agent-max-tokens">Token Budget</Label>
+              <Input
+                id="agent-max-tokens"
+                aria-label="Max tokens"
+                disabled={readOnly}
+                type="number"
+                min={200}
+                max={64000}
+                value={cfg.maxTokens !== undefined ? String(cfg.maxTokens) : ''}
+                onChange={(e) =>
+                  setConfigField(
+                    'maxTokens',
+                    e.target.value === '' ? undefined : Number(e.target.value),
+                  )
+                }
+                placeholder="8000"
+                className="h-8 text-xs font-mono-tech"
+              />
+            </div>
+            {(provider === 'gemini' || provider === 'groq') &&
+              renderCredentialSelect('aiAgent', 'Provider API Key Credential')}
           </div>
         );
+      }
       case 'humanApproval':
         return (
           <div className="space-y-2.5">

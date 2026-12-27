@@ -30,28 +30,28 @@ describe('validateWorkflowGraph (Kahn O(V+E))', () => {
     expect(result.topologicalOrder).toEqual(['start', 't1', 'end']);
   });
 
-  it('distinguishes structural validity from execution capability for Phase 7 AI nodes', () => {
+  it('distinguishes structural validity from execution capability for Phase 8 approval nodes', () => {
     const result = validateWorkflowGraph({
       schemaVersion: 1,
       nodes: [
         { id: 'start', type: 'manualTrigger', config: {} },
         {
-          id: 'agent',
-          type: 'aiAgent',
-          config: { provider: 'mock', model: 'local', instructions: 'Summarize issue.' },
+          id: 'approval',
+          type: 'humanApproval',
+          config: { summary: 'Approve external comment before posting.', expiryMinutes: 60 },
         },
         { id: 'end', type: 'output', config: {} },
       ],
       edges: [
-        { from: 'start', to: 'agent', port: 'default' },
-        { from: 'agent', to: 'end', port: 'default' },
+        { from: 'start', to: 'approval', port: 'default' },
+        { from: 'approval', to: 'end', port: 'default' },
       ],
     });
     expect(result.valid).toBe(true);
     expect(result.structureValid).toBe(true);
     expect(result.configValid).toBe(true);
     expect(result.executableInCurrentPhase).toBe(false);
-    expect(result.unsupportedExecutionNodeTypes).toEqual(['aiAgent']);
+    expect(result.unsupportedExecutionNodeTypes).toEqual(['humanApproval']);
   });
 
   it('accepts valid conditional fork and join graphs', () => {

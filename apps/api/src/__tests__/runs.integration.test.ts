@@ -48,15 +48,15 @@ const NON_EXECUTABLE_DEF = {
   nodes: [
     { id: 'start', type: 'manualTrigger', config: {} },
     {
-      id: 'agent',
-      type: 'aiAgent',
-      config: { provider: 'mock', model: 'local', instructions: 'Summarize issue.' },
+      id: 'approval',
+      type: 'humanApproval',
+      config: { summary: 'Approve external action before sending.', expiryMinutes: 60 },
     },
     { id: 'end', type: 'output', config: {} },
   ],
   edges: [
-    { from: 'start', to: 'agent', port: 'default' },
-    { from: 'agent', to: 'end', port: 'default' },
+    { from: 'start', to: 'approval', port: 'default' },
+    { from: 'approval', to: 'end', port: 'default' },
   ],
 };
 
@@ -295,8 +295,8 @@ describe('Execution API, Idempotency, RBAC, DB Constraints & Rerun (integration)
       .send({ input: {} })
       .expect(422);
 
-    // Non-executable node type (`aiAgent`, pending Phase 7) -> 422
-    const nonExecWf = await createAndPublishWorkflow(owner, 'Agent WF', NON_EXECUTABLE_DEF);
+    // Non-executable node type (`humanApproval`, pending Phase 8) -> 422
+    const nonExecWf = await createAndPublishWorkflow(owner, 'Approval WF', NON_EXECUTABLE_DEF);
     const nonExecRes = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${owner.workspaceId}/workflows/${nonExecWf.workflowId}/runs`)
       .set('Origin', TRUSTED_ORIGIN)
@@ -304,7 +304,7 @@ describe('Execution API, Idempotency, RBAC, DB Constraints & Rerun (integration)
       .set('X-CSRF-Token', owner.csrfToken)
       .send({ input: {} })
       .expect(422);
-    expect(JSON.stringify(nonExecRes.body)).toContain('aiAgent');
+    expect(JSON.stringify(nonExecRes.body)).toContain('humanApproval');
 
     // Archived workflow -> 409
     const execWf = await createAndPublishWorkflow(owner, 'To Archive', EXECUTABLE_LINEAR_DEF);

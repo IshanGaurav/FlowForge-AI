@@ -26,6 +26,32 @@ export async function lockWorkspaceClaimSlot(
 }
 
 /**
+ * Acquires the global AI quota advisory lock.
+ *
+ * Canonical lock order for AI quota reservation transactions (deadlock-free):
+ *   1. `lockGlobalAiQuota(tx)`
+ *   2. `lockWorkspaceAiQuota(tx, workspaceId)`
+ */
+export async function lockGlobalAiQuota(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock(hashtextextended('ff:ai_quota:global', 0))
+  `;
+}
+
+/**
+ * Acquires the workspace-scoped AI quota advisory lock.
+ * Always acquire AFTER `lockGlobalAiQuota(tx)`.
+ */
+export async function lockWorkspaceAiQuota(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+): Promise<void> {
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock(hashtextextended('ff:ai_quota:ws:' || ${workspaceId}, 0))
+  `;
+}
+
+/**
  * Canonical lock-acquisition helper for all Phase 4 execution state transitions.
  *
  * Deadlock-avoidance invariant:

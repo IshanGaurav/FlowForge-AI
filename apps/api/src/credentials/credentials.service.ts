@@ -515,6 +515,16 @@ export class CredentialsService {
           };
         }
       }
+    } else if (row.type === 'GEMINI_API_KEY' || row.type === 'GROQ_API_KEY') {
+      result = {
+        ok: true,
+        mode: 'live',
+        status: 'unsupported_live_check',
+        message: this.config.aiHostedProvidersEnabled
+          ? `Decrypted & validated ${row.type} envelope. Live LLM probes are skipped during credential checks to preserve free-tier request quotas.`
+          : `Decrypted & validated ${row.type} envelope. Hosted providers are disabled by default (AI_HOSTED_PROVIDERS_ENABLED=false).`,
+        testedAt: testedAt.toISOString(),
+      };
     } else {
       result = {
         ok: true,

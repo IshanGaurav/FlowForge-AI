@@ -1,4 +1,4 @@
-# FlowForge AI — Architecture (Phase 6 Baseline)
+# FlowForge AI — Architecture (Phase 7 Baseline)
 
 This document aligns the implemented Phase 5 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
 

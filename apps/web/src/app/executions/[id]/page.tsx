@@ -17,6 +17,7 @@ import { useRunEventStream } from '@/lib/use-run-event-stream';
 import { AppShell } from '@/components/app-shell';
 import { ExecutionGraph } from '@/components/execution-viewer/execution-graph';
 import { ExecutionNodeInspector } from '@/components/execution-viewer/execution-node-inspector';
+import { AgentStepsPanel } from '@/components/execution-viewer/agent-steps-panel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -402,6 +403,11 @@ export default function ExecutionDetailPage() {
                 ))}
               </CardContent>
             </Card>
+
+            {/* Agent Execution Inspector (Phase 7) */}
+            {run.agentSteps && run.agentSteps.length > 0 && (
+              <AgentStepsPanel steps={run.agentSteps} />
+            )}
 
             {/* External Effects Ledger (Phase 6) */}
             {run.effects && run.effects.length > 0 && (

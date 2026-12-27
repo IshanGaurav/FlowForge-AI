@@ -78,6 +78,10 @@ pnpm lint
 pnpm typecheck
 pnpm test
 
+# Phase 7 agentic AI verification
+pnpm eval:agent
+pnpm test:agent-crash-experiment
+
 # Live integration tests (requires healthy PostgreSQL and Valkey)
 pnpm test:integration
 pnpm queue:smoke

@@ -3,6 +3,7 @@ import {
   LivenessResponseSchema,
   ReadinessResponseSchema,
   type AddMemberRequest,
+  type AiProvidersStatusResponse,
   type ApiErrorDetail,
   type AuthMeResponse,
   type CreateCredentialRequest,
@@ -29,6 +30,7 @@ import {
   type UpdateCredentialRequest,
   type UpdateMemberRoleRequest,
   type UpdateTriggerRequest,
+  type UpdateWorkspaceAiPolicyRequest,
   type UpdateWorkflowRequest,
   type UpdateWorkspaceRequest,
   type WebhookDeliverySummary,
@@ -40,6 +42,8 @@ import {
   type WorkflowSummary,
   type WorkflowTemplate,
   type WorkflowVersionSummary,
+  type WorkspaceAiPolicyDto,
+  type WorkspaceAiUsageSummary,
   type WorkspaceDashboardSummary,
   type WorkspaceDetail,
   type WorkspaceMember,
@@ -605,4 +609,20 @@ export const apiTemplates = {
     requestSameOrigin<{ templates: WorkflowTemplate[] }>(
       `/api/v1/workspaces/${workspaceId}/templates`,
     ),
+};
+
+// --- AI Policy, Providers & Quotas (Phase 7) ---
+export const apiAi = {
+  getPolicy: (workspaceId: string) =>
+    requestSameOrigin<WorkspaceAiPolicyDto>(`/api/v1/workspaces/${workspaceId}/ai/policy`),
+  updatePolicy: (workspaceId: string, payload: UpdateWorkspaceAiPolicyRequest, csrfToken: string) =>
+    requestSameOrigin<WorkspaceAiPolicyDto>(`/api/v1/workspaces/${workspaceId}/ai/policy`, {
+      method: 'PATCH',
+      body: payload,
+      csrfToken,
+    }),
+  getUsage: (workspaceId: string) =>
+    requestSameOrigin<WorkspaceAiUsageSummary>(`/api/v1/workspaces/${workspaceId}/ai/usage`),
+  getProviders: (workspaceId: string) =>
+    requestSameOrigin<AiProvidersStatusResponse>(`/api/v1/workspaces/${workspaceId}/ai/providers`),
 };

@@ -207,13 +207,16 @@ export class RunsSseService {
 
     this.acquireSlot(params.userId);
 
+    const { res } = params;
     const abortController = new AbortController();
     const onClose = () => {
       abortController.abort();
     };
-    params.req.on('close', onClose);
+    // Listen on `res.on('close')` (reliable for bodyless GET requests in Node 24)
+    // and `req.on('aborted')` for abrupt client disconnects.
+    res.on('close', onClose);
+    params.req.on('aborted', onClose);
 
-    const { res } = params;
     let cursor = startCursor;
     const openedAt = Date.now();
     let lastHeartbeatAt = openedAt;
@@ -372,7 +375,8 @@ export class RunsSseService {
         await delayOrClose(pollMs, abortController.signal);
       }
     } finally {
-      params.req.removeListener('close', onClose);
+      res.removeListener('close', onClose);
+      params.req.removeListener('aborted', onClose);
       this.releaseSlot(params.userId);
       if (!res.destroyed && !res.writableEnded) {
         res.end();

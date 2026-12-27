@@ -1,8 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import {
+  AtomicQuotaManager,
+  DurableAgentRunner,
+  type AgentRunnerPolicyConfig,
+  type ProviderRegistry,
+} from '@flowforge/agent';
+import {
   COMPATIBLE_CREDENTIAL_TYPES_BY_NODE,
   CredentialMetadataSchema,
   WorkflowNodeJobPayloadSchema,
+  type AiProviderName,
   type CredentialType,
   type EdgeRunState,
   type ExecutionErrorClass,
@@ -86,6 +93,9 @@ export interface WorkflowNodeProcessorOptions {
   readonly credentialCipher?: CredentialCipher | null;
   readonly connectorQuota?: ValkeyConnectorQuota | null;
   readonly connectorPolicy?: ConnectorPolicy;
+  readonly agentRunner?: DurableAgentRunner;
+  readonly agentPolicyConfig?: AgentRunnerPolicyConfig;
+  readonly agentProviderRegistry?: ProviderRegistry;
   readonly leaseDurationMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly maxConcurrencyPerWorkspace?: number;
@@ -110,6 +120,21 @@ export interface WorkflowNodeProcessorOptions {
   readonly onAfterEffectSentBeforeCommit?: (
     claim: ClaimedNodeSnapshot,
     effectId: string,
+  ) => Promise<void>;
+  /**
+   * Test-only synchronization hook fired after a durable `agent_steps` completion checkpoint.
+   */
+  readonly onAfterAgentStepCheckpoint?: (
+    claim: ClaimedNodeSnapshot,
+    stepIndex: number,
+    kind: string,
+  ) => Promise<void>;
+  /**
+   * Test-only synchronization hook fired right before an agent invokes its LLM provider.
+   */
+  readonly onBeforeAgentProviderCall?: (
+    claim: ClaimedNodeSnapshot,
+    stepIndex: number,
   ) => Promise<void>;
 }
 
@@ -154,6 +179,7 @@ export class WorkflowNodeProcessor {
   private readonly credentialCipher: CredentialCipher | null;
   private readonly connectorQuota: ValkeyConnectorQuota | null;
   private readonly connectorPolicy: ConnectorPolicy;
+  private readonly agentRunner: DurableAgentRunner;
   readonly leaseDurationMs: number;
   readonly heartbeatIntervalMs: number;
   readonly maxConcurrencyPerWorkspace: number;
@@ -164,6 +190,8 @@ export class WorkflowNodeProcessor {
   private readonly onAfterClaim?: WorkflowNodeProcessorOptions['onAfterClaim'];
   private readonly onAfterEffectInFlight?: WorkflowNodeProcessorOptions['onAfterEffectInFlight'];
   private readonly onAfterEffectSentBeforeCommit?: WorkflowNodeProcessorOptions['onAfterEffectSentBeforeCommit'];
+  private readonly onAfterAgentStepCheckpoint?: WorkflowNodeProcessorOptions['onAfterAgentStepCheckpoint'];
+  private readonly onBeforeAgentProviderCall?: WorkflowNodeProcessorOptions['onBeforeAgentProviderCall'];
 
   constructor(options: WorkflowNodeProcessorOptions) {
     this.prisma = options.prisma;
@@ -180,6 +208,24 @@ export class WorkflowNodeProcessor {
       httpAllowedPorts: [443],
       requestTimeoutMs: options.defaultNodeTimeoutMs ?? 15_000,
     };
+    const agentPolicy: AgentRunnerPolicyConfig = options.agentPolicyConfig ?? {
+      aiHostedProvidersEnabled: false,
+      ollamaEnabled: false,
+      ollamaBaseUrl: 'http://127.0.0.1:11434',
+      mcpServerEnabled: true,
+      globalQuotaLimits: { maxRequestsPerHour: 200, maxTokensPerHour: 200_000 },
+      defaultAgentMaxTokens: 8000,
+      defaultCallTimeoutMs: 20_000,
+      defaultTotalTimeoutMs: 90_000,
+    };
+    this.agentRunner =
+      options.agentRunner ??
+      new DurableAgentRunner({
+        prisma: options.prisma,
+        policyConfig: agentPolicy,
+        providerRegistry: options.agentProviderRegistry,
+        quotaManager: new AtomicQuotaManager(options.prisma, agentPolicy.globalQuotaLimits),
+      });
     this.leaseDurationMs = options.leaseDurationMs ?? 15_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
     this.maxConcurrencyPerWorkspace = options.maxConcurrencyPerWorkspace ?? 2;
@@ -190,6 +236,8 @@ export class WorkflowNodeProcessor {
     this.onAfterClaim = options.onAfterClaim;
     this.onAfterEffectInFlight = options.onAfterEffectInFlight;
     this.onAfterEffectSentBeforeCommit = options.onAfterEffectSentBeforeCommit;
+    this.onAfterAgentStepCheckpoint = options.onAfterAgentStepCheckpoint;
+    this.onBeforeAgentProviderCall = options.onBeforeAgentProviderCall;
   }
 
   async processJob(rawPayload: unknown): Promise<ProcessJobOutcome> {
@@ -255,6 +303,51 @@ export class WorkflowNodeProcessor {
         );
         executionResult = connectorRun.result;
         effectContext = connectorRun.effectContext;
+      } else if (claim.node.type === 'aiAgent') {
+        const agentResult = await this.agentRunner.run({
+          workspaceId: claim.workspaceId,
+          runId: claim.runId,
+          nodeRunId: claim.nodeRunId,
+          nodeId: claim.nodeId,
+          node: claim.node,
+          workerId: this.workerId,
+          fenceToken: claim.fenceToken,
+          runInput: claim.runInput,
+          predecessorOutputs: claim.predecessorOutputs,
+          signal: abortController.signal,
+          resolveApiKey: async (provider: AiProviderName, credentialRef?: string) => {
+            if (!credentialRef) return undefined;
+            const resolved = await this.resolveCredentialForNode(claim, { credentialRef });
+            if (!resolved) return undefined;
+            const expectedType =
+              provider === 'gemini'
+                ? 'GEMINI_API_KEY'
+                : provider === 'groq'
+                  ? 'GROQ_API_KEY'
+                  : null;
+            if (expectedType && resolved.type !== expectedType) {
+              throw new ExecutionError(
+                'PERMANENT',
+                'CREDENTIAL_TYPE_MISMATCH',
+                `Credential type ${resolved.type} does not match AI provider "${provider}".`,
+              );
+            }
+            const rawKey = resolved.secret.apiKey;
+            return typeof rawKey === 'string' && rawKey.trim().length > 0
+              ? rawKey.trim()
+              : undefined;
+          },
+          onAfterStepCheckpoint: this.onAfterAgentStepCheckpoint
+            ? (stepIndex, kind) => this.onAfterAgentStepCheckpoint!(claim, stepIndex, kind)
+            : undefined,
+          onBeforeProviderCall: this.onBeforeAgentProviderCall
+            ? (stepIndex) => this.onBeforeAgentProviderCall!(claim, stepIndex)
+            : undefined,
+        });
+        executionResult = {
+          output: agentResult.output,
+          activePorts: ['default'],
+        };
       } else {
         executionResult = await executeNodeWithGuards(
           this.registry,

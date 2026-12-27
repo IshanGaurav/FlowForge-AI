@@ -66,6 +66,9 @@ model Workspace {
   triggers          Trigger[]
   webhookDeliveries WebhookDelivery[]
   effects           Effect[]
+  aiPolicy          WorkspaceAiPolicy?
+  agentSteps        AgentStep[]
+  usageReservations UsageReservation[]
 
   @@map("workspaces")
 }
@@ -255,6 +258,8 @@ model WorkflowRun {
   edgeRuns        EdgeRun[]
   events          ExecutionEvent[]
   effects         Effect[]
+  agentSteps      AgentStep[]
+  usageReservations UsageReservation[]
 
   @@unique([workspaceId, id], map: "uq_workflow_runs_workspace_id")
   @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "idx_workflow_runs_ws_created_id")
@@ -291,6 +296,7 @@ model NodeRun {
   attempts    NodeAttempt[]
   outboxItems Outbox[]
   effects     Effect[]
+  agentSteps  AgentStep[]
 
   @@unique([runId, nodeId], map: "uq_node_runs_run_node")
   @@unique([workspaceId, id], map: "uq_node_runs_workspace_id")
@@ -402,6 +408,8 @@ enum CredentialType {
   SLACK_WEBHOOK
   HTTP_BEARER
   HTTP_API_KEY
+  GEMINI_API_KEY
+  GROQ_API_KEY
 }
 
 enum EffectStatus {
@@ -534,4 +542,121 @@ model Effect {
   @@index([workspaceId, status, updatedAt], map: "idx_effects_ws_status_updated")
   @@index([runId, nodeRunId], map: "idx_effects_run_node")
   @@map("effects")
+}
+
+// ============================================================
+// Phase 7 — Agentic AI Runtime, Durable Checkpoints & Quotas
+// ============================================================
+
+enum AgentStepKind {
+  MODEL_CALL
+  TOOL_CALL
+  FINAL_OUTPUT
+  RECOVERY
+}
+
+enum AgentStepStatus {
+  STARTED
+  COMPLETED
+  FAILED
+  UNCERTAIN
+  CANCELLED
+}
+
+enum UsageReservationStatus {
+  RESERVED
+  SETTLED
+  SETTLED_UNKNOWN
+  RELEASED
+}
+
+model WorkspaceAiPolicy {
+  workspaceId          String   @id @map("workspace_id") @db.Uuid
+  enabledProviders     String[] @default(["mock"]) @map("enabled_providers")
+  allowedModels        Json     @default("{}") @map("allowed_models") @db.JsonB
+  allowedMcpTools      String[] @default(["search_issues", "get_issue", "list_pull_requests", "get_check_status"]) @map("allowed_mcp_tools")
+  maxRequestsPerHour   Int      @default(60) @map("max_requests_per_hour")
+  maxTokensPerHour     Int      @default(60000) @map("max_tokens_per_hour")
+  maxTokensPerRun      Int      @default(12000) @map("max_tokens_per_run")
+  maxStepsPerAgent     Int      @default(6) @map("max_steps_per_agent")
+  maxToolCallsPerAgent Int      @default(6) @map("max_tool_calls_per_agent")
+  allowHostedProviders Boolean  @default(false) @map("allow_hosted_providers")
+  allowLocalOllama     Boolean  @default(false) @map("allow_local_ollama")
+  updatedByUserId      String?  @map("updated_by_user_id") @db.Uuid
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("workspace_ai_policies")
+}
+
+model AgentStep {
+  id               String          @id @default(uuid()) @db.Uuid
+  workspaceId      String          @map("workspace_id") @db.Uuid
+  runId            String          @map("run_id") @db.Uuid
+  nodeRunId        String          @map("node_run_id") @db.Uuid
+  stepIndex        Int             @map("step_index")
+  kind             AgentStepKind
+  status           AgentStepStatus
+  provider         String          @db.VarChar(32)
+  model            String          @db.VarChar(128)
+  isMock           Boolean         @default(false) @map("is_mock")
+  toolServer       String?         @map("tool_server") @db.VarChar(64)
+  toolName         String?         @map("tool_name") @db.VarChar(64)
+  logicalCallKey   String?         @map("logical_call_key") @db.VarChar(160)
+  fenceToken       BigInt          @map("fence_token")
+  sanitizedInput   Json?           @map("sanitized_input") @db.JsonB
+  sanitizedOutput  Json?           @map("sanitized_output") @db.JsonB
+  promptTokens     Int             @default(0) @map("prompt_tokens")
+  completionTokens Int             @default(0) @map("completion_tokens")
+  totalTokens      Int             @default(0) @map("total_tokens")
+  durationMs       Int?            @map("duration_ms")
+  finishReason     String?         @map("finish_reason") @db.VarChar(64)
+  errorCategory    String?         @map("error_category") @db.VarChar(64)
+  errorMessage     String?         @map("error_message") @db.VarChar(1000)
+  startedAt        DateTime        @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt      DateTime?       @map("completed_at") @db.Timestamptz(6)
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run       WorkflowRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, map: "fk_agent_steps_ws_run")
+  nodeRun   NodeRun     @relation(fields: [workspaceId, runId, nodeRunId], references: [workspaceId, runId, id], onDelete: Cascade, map: "fk_agent_steps_ws_run_node")
+
+  @@unique([nodeRunId, stepIndex], map: "uq_agent_steps_node_step_index")
+  @@index([workspaceId, runId, nodeRunId, stepIndex], map: "idx_agent_steps_ws_run_node_step")
+  @@index([workspaceId, status], map: "idx_agent_steps_ws_status")
+  @@map("agent_steps")
+}
+
+model UsageReservation {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  workspaceId            String                 @map("workspace_id") @db.Uuid
+  runId                  String?                @map("run_id") @db.Uuid
+  nodeRunId              String?                @map("node_run_id") @db.Uuid
+  logicalCallKey         String                 @map("logical_call_key") @db.VarChar(160)
+  provider               String                 @db.VarChar(32)
+  model                  String                 @db.VarChar(128)
+  isMock                 Boolean                @default(false) @map("is_mock")
+  windowStart            DateTime               @map("window_start") @db.Timestamptz(6)
+  reservedRequests       Int                    @default(1) @map("reserved_requests")
+  reservedTokens         Int                    @map("reserved_tokens")
+  actualPromptTokens     Int?                   @map("actual_prompt_tokens")
+  actualCompletionTokens Int?                   @map("actual_completion_tokens")
+  actualTotalTokens      Int?                   @map("actual_total_tokens")
+  status                 UsageReservationStatus @default(RESERVED)
+  reason                 String?                @db.VarChar(256)
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  settledAt              DateTime?              @map("settled_at") @db.Timestamptz(6)
+  updatedAt              DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workspace Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  run       WorkflowRun? @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: SetNull, map: "fk_usage_reservations_ws_run")
+
+  @@unique([workspaceId, logicalCallKey], map: "uq_usage_reservations_ws_call_key")
+  @@index([workspaceId, windowStart, status], map: "idx_usage_reservations_ws_window_status")
+  @@index([windowStart, status], map: "idx_usage_reservations_global_window_status")
+  @@index([status, createdAt], map: "idx_usage_reservations_status_created")
+  @@map("usage_reservations")
 }

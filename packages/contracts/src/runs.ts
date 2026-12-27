@@ -4,6 +4,7 @@ import { UuidSchema } from './identifiers';
 import { PaginationMetaSchema } from './api';
 import { WorkflowLayoutSchema } from './workflows';
 import { EffectSummarySchema } from './triggers';
+import { AgentStepSummarySchema } from './agent';
 
 export const WORKFLOW_EXECUTION_QUEUE_NAME = 'flowforge-workflow-nodes' as const;
 
@@ -180,6 +181,7 @@ export const WorkflowRunDetailSchema = WorkflowRunSummarySchema.extend({
   nodeRuns: z.array(NodeRunSummarySchema),
   edgeRuns: z.array(EdgeRunSummarySchema),
   effects: z.array(EffectSummarySchema).default([]),
+  agentSteps: z.array(AgentStepSummarySchema).default([]),
 });
 
 export const CreateWorkflowRunResponseSchema = z.object({

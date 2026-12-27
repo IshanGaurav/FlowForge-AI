@@ -12,6 +12,9 @@ export {
   CredentialType,
   EffectStatus,
   WebhookDeliveryStatus,
+  AgentStepKind,
+  AgentStepStatus,
+  UsageReservationStatus,
 } from './generated/prisma/client';
 export type {
   User,
@@ -31,6 +34,9 @@ export type {
   Trigger,
   WebhookDelivery,
   Effect,
+  WorkspaceAiPolicy,
+  AgentStep,
+  UsageReservation,
 } from './generated/prisma/client';
 export {
   createPrismaClient,
@@ -41,6 +47,8 @@ export {
 export {
   MAX_EVENT_PAYLOAD_BYTES,
   lockWorkspaceClaimSlot,
+  lockGlobalAiQuota,
+  lockWorkspaceAiQuota,
   lockWorkflowRunForUpdate,
   getDbNow,
   appendExecutionEvents,

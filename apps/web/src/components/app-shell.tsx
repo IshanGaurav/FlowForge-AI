@@ -6,6 +6,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import {
   Activity,
   CheckSquare,
+  Cpu,
   ExternalLink,
   GitBranch,
   KeyRound,
@@ -119,6 +120,7 @@ export function AppShell({ title, children, statusBadge, fullBleed = false }: Ap
     { href: '/workflows', label: 'Workflows', icon: GitBranch, enabled: true },
     { href: '/executions', label: 'Executions', icon: PlayCircle, enabled: true },
     { href: '/credentials', label: 'Credentials', icon: KeyRound, enabled: true },
+    { href: '/usage', label: 'AI & Quotas', icon: Cpu, enabled: true },
     {
       href: '/members',
       label: 'Members & RBAC',

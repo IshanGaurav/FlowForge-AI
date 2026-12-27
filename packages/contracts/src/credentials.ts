@@ -9,6 +9,8 @@ export const CredentialTypeSchema = z.enum([
   'SLACK_WEBHOOK',
   'HTTP_BEARER',
   'HTTP_API_KEY',
+  'GEMINI_API_KEY',
+  'GROQ_API_KEY',
 ]);
 
 export type CredentialType = z.infer<typeof CredentialTypeSchema>;
@@ -101,6 +103,18 @@ export const HttpApiKeySecretSchema = z
   })
   .strict();
 
+export const GeminiApiKeySecretSchema = z
+  .object({
+    apiKey: z.string().trim().min(16).max(512),
+  })
+  .strict();
+
+export const GroqApiKeySecretSchema = z
+  .object({
+    apiKey: z.string().trim().min(16).max(512),
+  })
+  .strict();
+
 export function getSecretSchemaForCredentialType(type: CredentialType): z.ZodType {
   switch (type) {
     case 'GITHUB_APP_INSTALLATION':
@@ -117,6 +131,10 @@ export function getSecretSchemaForCredentialType(type: CredentialType): z.ZodTyp
       return HttpBearerSecretSchema;
     case 'HTTP_API_KEY':
       return HttpApiKeySecretSchema;
+    case 'GEMINI_API_KEY':
+      return GeminiApiKeySecretSchema;
+    case 'GROQ_API_KEY':
+      return GroqApiKeySecretSchema;
   }
 }
 
@@ -182,6 +200,7 @@ export const COMPATIBLE_CREDENTIAL_TYPES_BY_NODE: Readonly<
   githubAction: ['GITHUB_APP_INSTALLATION', 'GITHUB_TOKEN'],
   slackNotify: ['SLACK_BOT_TOKEN', 'SLACK_WEBHOOK'],
   httpRequest: ['HTTP_BEARER', 'HTTP_API_KEY'],
+  aiAgent: ['GEMINI_API_KEY', 'GROQ_API_KEY'],
 };
 
 export type CreateCredentialRequest = z.infer<typeof CreateCredentialRequestSchema>;

@@ -89,6 +89,41 @@ export const ApiEnvSchema = z
       .default(60),
     CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN: z.coerce.number().int().min(1).max(100000).default(300),
     WEBHOOK_RATE_LIMIT_MAX_PER_MIN: z.coerce.number().int().min(1).max(10000).default(60),
+    AI_HOSTED_PROVIDERS_ENABLED: BooleanStringSchema.default(false),
+    OLLAMA_ENABLED: BooleanStringSchema.default(false),
+    OLLAMA_BASE_URL: z
+      .string()
+      .trim()
+      .default('http://127.0.0.1:11434')
+      .refine((value) => {
+        try {
+          const parsed = new URL(value);
+          return (
+            parsed.protocol === 'http:' &&
+            (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+          );
+        } catch {
+          return false;
+        }
+      }, 'OLLAMA_BASE_URL must be an http:// loopback URL (127.0.0.1 or localhost)'),
+    AI_GLOBAL_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().min(1).max(100000).default(200),
+    AI_GLOBAL_MAX_TOKENS_PER_HOUR: z.coerce.number().int().min(1000).max(100000000).default(200000),
+    AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(10000)
+      .default(60),
+    AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR: z.coerce
+      .number()
+      .int()
+      .min(500)
+      .max(10000000)
+      .default(60000),
+    AI_DEFAULT_AGENT_MAX_TOKENS: z.coerce.number().int().min(200).max(64000).default(8000),
+    AI_DEFAULT_CALL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(20000),
+    AI_DEFAULT_TOTAL_TIMEOUT_MS: z.coerce.number().int().min(2000).max(300000).default(90000),
+    MCP_SERVER_ENABLED: BooleanStringSchema.default(true),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
@@ -144,6 +179,17 @@ export interface ApiConfig {
   readonly connectorMaxRequestsPerWorkspacePerMin: number;
   readonly connectorMaxRequestsGlobalPerMin: number;
   readonly webhookRateLimitMaxPerMin: number;
+  readonly aiHostedProvidersEnabled: boolean;
+  readonly ollamaEnabled: boolean;
+  readonly ollamaBaseUrl: string;
+  readonly aiGlobalMaxRequestsPerHour: number;
+  readonly aiGlobalMaxTokensPerHour: number;
+  readonly aiDefaultWorkspaceMaxRequestsPerHour: number;
+  readonly aiDefaultWorkspaceMaxTokensPerHour: number;
+  readonly aiDefaultAgentMaxTokens: number;
+  readonly aiDefaultCallTimeoutMs: number;
+  readonly aiDefaultTotalTimeoutMs: number;
+  readonly mcpServerEnabled: boolean;
 }
 
 function parseCsvList(raw: string): string[] {
@@ -198,5 +244,16 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     connectorMaxRequestsPerWorkspacePerMin: parsed.CONNECTOR_MAX_REQUESTS_PER_WORKSPACE_PER_MIN,
     connectorMaxRequestsGlobalPerMin: parsed.CONNECTOR_MAX_REQUESTS_GLOBAL_PER_MIN,
     webhookRateLimitMaxPerMin: parsed.WEBHOOK_RATE_LIMIT_MAX_PER_MIN,
+    aiHostedProvidersEnabled: parsed.AI_HOSTED_PROVIDERS_ENABLED,
+    ollamaEnabled: parsed.OLLAMA_ENABLED,
+    ollamaBaseUrl: parsed.OLLAMA_BASE_URL,
+    aiGlobalMaxRequestsPerHour: parsed.AI_GLOBAL_MAX_REQUESTS_PER_HOUR,
+    aiGlobalMaxTokensPerHour: parsed.AI_GLOBAL_MAX_TOKENS_PER_HOUR,
+    aiDefaultWorkspaceMaxRequestsPerHour: parsed.AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR,
+    aiDefaultWorkspaceMaxTokensPerHour: parsed.AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR,
+    aiDefaultAgentMaxTokens: parsed.AI_DEFAULT_AGENT_MAX_TOKENS,
+    aiDefaultCallTimeoutMs: parsed.AI_DEFAULT_CALL_TIMEOUT_MS,
+    aiDefaultTotalTimeoutMs: parsed.AI_DEFAULT_TOTAL_TIMEOUT_MS,
+    mcpServerEnabled: parsed.MCP_SERVER_ENABLED,
   };
 }

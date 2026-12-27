@@ -169,6 +169,12 @@ jobs:
       - name: Run external effect crash recovery experiment
         run: pnpm run test:effect-crash-experiment
 
+      - name: Run agentic AI crash recovery experiment
+        run: pnpm run test:agent-crash-experiment
+
+      - name: Run offline deterministic agent evaluation
+        run: pnpm run eval:agent
+
   e2e:
     name: Playwright E2E (Visual Studio & Live SSE)
     runs-on: ubuntu-latest

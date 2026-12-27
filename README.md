@@ -2,9 +2,9 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 6 — Secure External Integrations, Credential Vault, Webhooks, Schedules & External Effect Reconciliation.**
-> Implemented: AES-256-GCM versioned credential vault (`OWNER`-only `credentials:manage`, fresh 96-bit nonces, 128-bit auth tag, AAD binding, write-only UI `/credentials`, rotation, revocation, safe `/references` dropdown in Visual Studio); GitHub (`getIssue`, `listIssues`, `listPullRequests`, `getChecks`, fixture-mode `addComment`/`addLabels`), Slack (`slackNotify` with mention neutralization), and SSRF-protected HTTP (`httpRequest` with `ipaddr.js`, DNS pinning, TLS SNI, redirect/size/host/port controls) connectors under `packages/connectors`; cluster-wide atomic Valkey quotas (fail-closed); 3-phase durable External Effect Ledger (`INTENT_RECORDED`, `IN_FLIGHT`, `CONFIRMED`, `DEFINITELY_FAILED`, `NEEDS_REVIEW`) with real child-worker crash reconciliation; signed GitHub webhook ingestion (`POST /api/v1/webhooks/github/:connectionId`, raw-body HMAC-SHA256, dedupe + digest conflict `409`); durable UTC cron schedule triggers (`cron-parser@5.10.7`, `FOR UPDATE SKIP LOCKED`, bounded catch-up); and starter workflow templates.
-> Real **live external writes** remain strictly gated (`422 LIVE_WRITE_APPROVAL_REQUIRED`) until Phase 8 exact-action human approval workflows. AI agents, MCP integration, and human approvals are **planned for Phase 7–8**.
+> **Current Phase:** **Phase 7 — Agentic AI Runtime, Multi-Provider LLM Abstraction, MCP, Durable Agent State, Atomic Quotas & Evaluation.**
+> Implemented (in addition to Phases 2–6): normalized LLM provider abstraction (`mock`, optional `gemini`, optional `groq`, optional loopback `ollama`) in `packages/agent` with zero-cost fail-closed defaults (`AI_HOSTED_PROVIDERS_ENABLED=false`, `OLLAMA_ENABLED=false`) and zero silent fallback to `mock`; genuine `@modelcontextprotocol/sdk@1.32.3` `flowforge-ops` stdio MCP server (4 read-only fixture tools: `search_issues`, `get_issue`, `list_pull_requests`, `get_check_status`) and policy-enforcing client; prompt-injection boundaries (`<untrusted_data>`), secret/CoT redaction, and forbidden-label guards; durable crash-resumable `agent_steps` checkpoints (migration #7) with zero DB locks held during model/MCP I/O; atomic advisory-locked (`global -> workspace`) PostgreSQL `usage_reservations` with conservative `SETTLED_UNKNOWN` retention; `aiAgent` Visual Studio inspector, Agent Execution Inspector panel on `/executions/[id]`, and `/usage` AI Policy & Quotas page; two AI workflow templates (`ai-github-issue-triage`, `ai-engineering-status-report`); and a reproducible 30-case offline deterministic evaluation harness (`pnpm eval:agent`, `LIVE MODEL QUALITY: NOT VERIFIED`).
+> Real **live external writes** and `humanApproval` nodes remain strictly gated (`422 LIVE_WRITE_APPROVAL_REQUIRED`) until Phase 8 exact-action human approval workflows.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
 ## Zero-Cost Policy
@@ -27,8 +27,8 @@ FlowForge-AI/
 │   ├── database/       # Server-only Prisma 7 + PostgreSQL 17 schema, migrations, seed
 │   ├── telemetry/      # Server-only Pino logger with redaction & error sanitization
 │   ├── engine/         # Pure DAG validator, state machines, retry policy, runtime resolver & executors
-│   ├── agent/          # Conceptual AI agent/MCP interfaces (planned later phase)
-│   ├── connectors/     # Conceptual connector/effect interfaces (planned later phase)
+│   ├── agent/          # Phase 7 multi-provider LLM, MCP stdio server/client, durable runner, quotas, eval
+│   ├── connectors/     # Phase 6 credential vault, SSRF-pinned HTTP, GitHub & Slack connectors
 │   └── test-utils/     # FakeClock, isolated IDs, env overrides, .env loader
 ├── infra/              # Docker Compose notes & containerization roadmap
 ├── docs/               # Phase 1 spec, architecture, setup guide, ADRs, verification

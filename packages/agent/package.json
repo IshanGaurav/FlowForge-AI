@@ -2,7 +2,7 @@
   "name": "@flowforge/agent",
   "version": "0.1.0",
   "private": true,
-  "description": "Foundational AI agent runtime interfaces (implementation planned for later phase).",
+  "description": "FlowForge AI multi-provider LLM abstraction, MCP client/server, durable agent runner, atomic quota manager, and offline evaluation harness.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
@@ -10,9 +10,19 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "eval": "tsx src/eval/eval-cli.ts"
   },
   "dependencies": {
-    "@flowforge/contracts": "workspace:*"
+    "@flowforge/connectors": "workspace:*",
+    "@flowforge/contracts": "workspace:*",
+    "@flowforge/database": "workspace:*",
+    "@flowforge/engine": "workspace:*",
+    "@flowforge/telemetry": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@flowforge/test-utils": "workspace:*"
   }
 }

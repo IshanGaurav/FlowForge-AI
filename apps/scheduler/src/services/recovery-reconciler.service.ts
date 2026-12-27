@@ -1,4 +1,5 @@
 import type { Queue } from 'bullmq';
+import { AtomicQuotaManager } from '@flowforge/agent';
 import {
   CredentialMetadataSchema,
   WorkflowDefinitionSchema,
@@ -1147,5 +1148,21 @@ export class RecoveryReconciler {
     }
 
     return redispatched;
+  }
+
+  /**
+   * Reconciles abandoned `RESERVED` AI quota rows conservatively into `SETTLED_UNKNOWN`
+   * so crashed worker calls never silently reset token consumption to 0.
+   */
+  async reconcileAbandonedUsageReservations(staleAfterMs = 120_000): Promise<number> {
+    const manager = new AtomicQuotaManager(this.prisma);
+    const count = await manager.reconcileAbandonedReservations(staleAfterMs);
+    if (count > 0) {
+      this.logger.info(
+        { event: 'ai_reservations_reconciled_unknown', count },
+        'Conservatively settled abandoned AI usage reservations as SETTLED_UNKNOWN',
+      );
+    }
+    return count;
   }
 }

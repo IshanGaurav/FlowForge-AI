@@ -49,6 +49,7 @@ export const SchedulerEnvSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((v) => v === 'true'),
+  AI_RESERVATION_STALE_MS: z.coerce.number().int().min(1000).max(3600000).default(120000),
 });
 
 export interface SchedulerConfig {
@@ -69,6 +70,7 @@ export interface SchedulerConfig {
   readonly credentialEncryptionKeys: string;
   readonly connectorFixtureModeEnabled: boolean;
   readonly connectorLiveWritesEnabled: boolean;
+  readonly aiReservationStaleMs: number;
 }
 
 export function loadSchedulerEnv(
@@ -93,5 +95,6 @@ export function loadSchedulerEnv(
     credentialEncryptionKeys: parsed.CREDENTIAL_ENCRYPTION_KEYS,
     connectorFixtureModeEnabled: parsed.CONNECTOR_FIXTURE_MODE_ENABLED,
     connectorLiveWritesEnabled: parsed.CONNECTOR_LIVE_WRITES_ENABLED,
+    aiReservationStaleMs: parsed.AI_RESERVATION_STALE_MS,
   };
 }

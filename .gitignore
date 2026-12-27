@@ -13,6 +13,7 @@ packages/database/src/generated/
 coverage/
 test-results/
 playwright-report/
+packages/agent/eval-reports/
 
 # Environment & secrets (never commit real secrets)
 .env
