@@ -1,58 +1,80 @@
-# FlowForge AI — Architecture (Phase 10 Baseline)
+# FlowForge AI — Architecture & System Design
 
-This document aligns the implemented repository (Phases 2–10) with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md). See [deployment.md](deployment.md) for container topology and [benchmarks.md](benchmarks.md) for measured performance/recovery results.
+FlowForge AI is a self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a modular-monolith NestJS API (`apps/api`), dedicated `apps/worker` and `apps/scheduler` processes, and a Next.js App Router frontend (`apps/web`) sharing strict TypeScript domain packages under `packages/*`.
 
-## 1. System Topology
+- **PostgreSQL 17** is the sole authoritative durable source of truth (21 relational models, composite tenant FKs, immutability triggers, transactional outbox, fencing tokens, external effect ledger, approval decisions, and atomic token quotas).
+- **Valkey 8 + BullMQ 6** provide asynchronous job transport (`flowforge-workflow-nodes`) and atomic fail-closed rate limiting. Losing Valkey never loses committed workflow state; the scheduler reconciles eligible work from PostgreSQL.
+- **Zero-cost default policy:** `CONNECTOR_LIVE_WRITES_ENABLED=false`, `AI_HOSTED_PROVIDERS_ENABLED=false`, `OLLAMA_ENABLED=false`, and `OTEL_ENABLED=false`.
 
-FlowForge AI runs as a modular monolith NestJS API (`apps/api`, port `4000`), dedicated `apps/worker` and `apps/scheduler` processes, and a Next.js App Router frontend (`apps/web`, port `3000`) proxying `/api/v1/*` same-origin to the API.
+> **Design Note:** All diagrams below reflect the **actual implemented codebase and Prisma schema**, not hypothetical designs. Future production scale-out proposals are isolated in Section 11.
 
-- **PostgreSQL 17** is the canonical durable source of truth (users, sessions, workspaces, memberships, workflows, immutable versions, audit events, workflow runs, node runs, edge runs, node attempts, transactional outbox, and execution events).
-- **Valkey 8 + BullMQ 6** provide asynchronous queue transport (`flowforge-workflow-nodes` separate from `flowforge-infra-smoke`) and atomic authentication rate limiting (fail-closed `503` if unavailable).
+---
 
-## 2. Authentication & Session Lifecycle
+## 1. High-Level System Architecture
 
 ```mermaid
-sequenceDiagram
-  participant B as Browser (Next.js same-origin)
-  participant P as Next.js /api/v1 Rewrite
-  participant A as NestJS API
-  participant V as Valkey Rate Limit
-  participant DB as PostgreSQL
-
-  B->>P: POST /api/v1/auth/login (email, password)
-  P->>A: Forward request
-  A->>A: OriginCheckGuard (Origin / Referer / Sec-Fetch-Site)
-  A->>V: Atomic Lua INCR (HMAC IP & account keys)
-  V-->>A: Allowed (or 429 / fail-closed 503)
-  A->>DB: Find user by normalized email
-  A->>A: Argon2id verify (or dummy hash if missing/locked)
-  A->>DB: Revoke prior session + insert new SHA-256 tokenHash
-  A-->>B: Set-Cookie ff_session (HttpOnly, SameSite=Lax) + {user, workspaces, csrfToken}
+flowchart TD
+  U["Browser (Next.js App Router)"] --> P["Runtime API & SSE Proxy (/api/v1/[...path])"]
+  G["GitHub Webhook (HMAC-SHA256)"] --> P
+  P --> A["NestJS Modular Monolith API (:4000)"]
+  A <--> DB[("PostgreSQL 17 (Source of Truth)")]
+  A <--> V[("Valkey 8 (Rate Limit & BullMQ)")]
+  S["Scheduler Process (Outbox / Reconciler / Cron)"] <--> DB
+  S --> V
+  V --> W["Worker Replicas (BullMQ Consumers)"]
+  W <--> DB
+  W --> C["Connector Registry (SSRF-Pinned)"]
+  W --> R["Durable Agent Runner"]
+  R --> L["LLM Providers (Mock / Gemini / Groq / Ollama)"]
+  R --> M["Allowlisted MCP Stdio Server (flowforge-ops)"]
+  C --> X["GitHub / Slack / Allowlisted HTTP"]
+  A --> T["Telemetry (Pino + OTel + Prometheus)"]
+  W --> T
+  S --> T
+  A -->|Unbuffered SSE| P
 ```
 
-- **Session token:** 256-bit CSPRNG opaque token; only its SHA-256 hash is stored in `sessions.token_hash`.
-- **Cookie policy:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no broad `Domain`. `SESSION_COOKIE_SECURE=true` is enforced when `NODE_ENV=production` (`false` only as explicit loopback HTTP dev/test exception).
-- **Expiry:** Configurable via `SESSION_TTL_HOURS` (default `168` h).
-- **CSRF defense:** HMAC-SHA256 token bound to `(CSRF_SECRET, sessionId, sessionTokenHash)` sent via `X-CSRF-Token` and verified with `crypto.timingSafeEqual`. Kept strictly in React memory (never `localStorage` / `sessionStorage`).
-- **Not implemented in Phase 3:** External email verification, password recovery via email, and enterprise SSO.
+## 2. Monorepo & Service Boundaries
 
-## 3. Centralized RBAC Permission Matrix
+ESLint enforces strict import isolation (`eslint.config.mjs`): `apps/web` may import `@flowforge/contracts` only — never `@flowforge/database`, `@flowforge/engine`, `@flowforge/agent`, `@flowforge/connectors`, `@flowforge/telemetry`, `prisma`, `bullmq`, `ioredis`, `dotenv`, or `pino`.
 
-| Permission                                | OWNER | EDITOR | APPROVER | VIEWER |
-| ----------------------------------------- | :---: | :----: | :------: | :----: |
-| `workspace:read`                          |   ✓   |   ✓    |    ✓     |   ✓    |
-| `workspace:update`                        |   ✓   |   —    |    —     |   —    |
-| `members:read` / `members:manage`         |   ✓   |   —    |    —     |   —    |
-| `workflows:read`                          |   ✓   |   ✓    |    ✓     |   ✓    |
-| `workflows:write` / `publish` / `archive` |   ✓   |   ✓    |    —     |   —    |
-| `workflows:execute` _(Phase 4+)_          |   ✓   |   ✓    |    —     |   —    |
-| `credentials:manage` _(Phase 6+)_         |   ✓   |   —    |    —     |   —    |
-| `approvals:decide` _(Phase 8+)_           |   ✓   |   —    |    ✓     |   —    |
-| `audit:read`                              |   ✓   |   —    |    —     |   —    |
+```mermaid
+flowchart LR
+  subgraph Apps
+    WEB["apps/web (Next.js 16)"]
+    API["apps/api (NestJS 12)"]
+    WRK["apps/worker (BullMQ 6)"]
+    SCH["apps/scheduler"]
+  end
+  subgraph Packages
+    CTR["@flowforge/contracts"]
+    ENG["@flowforge/engine"]
+    DBP["@flowforge/database"]
+    CON["@flowforge/connectors"]
+    AGT["@flowforge/agent"]
+    TEL["@flowforge/telemetry"]
+    TU["@flowforge/test-utils"]
+  end
+  WEB --> CTR
+  API --> CTR & ENG & DBP & CON & AGT & TEL
+  WRK --> CTR & ENG & DBP & CON & AGT & TEL
+  SCH --> CTR & ENG & DBP & CON & AGT & TEL
+  ENG --> CTR
+  DBP --> CTR
+  CON --> CTR & ENG & DBP & TEL
+  AGT --> CTR & ENG & DBP & CON & TEL
+  TU -.->|dev/test only| API & WRK & SCH
+```
 
-Default deny: `WorkspacePermissionGuard` rejects any missing permission metadata, non-membership, or unpermitted role with HTTP `403`. Member role changes and removals acquire `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE` so concurrent mutations can never leave zero `OWNER`s.
+**Why separate `api`, `worker`, and `scheduler` processes?**
 
-## 4. Updated Entity-Relationship Diagram (Phase 4)
+- Isolates HTTP request latency from long-running node executions, MCP child processes, and cron/recovery sweeps.
+- Enables independent horizontal scaling of `worker` replicas (`--scale worker=N`) without multiplying singleton schedule/reconciliation sweeps or HTTP ingress ports.
+- Allows a worker process to crash (`SIGKILL`) without taking down the API, SSE streams, or the scheduler that recovers its expired lease.
+
+## 3. Complete Database Entity-Relationship Design (21 Prisma Models)
+
+All tenant-scoped tables carry `workspace_id` and composite tenant foreign keys preventing cross-workspace links at the PostgreSQL layer. Published `workflow_versions` are protected by a `BEFORE UPDATE` immutability trigger (`trg_workflow_versions_immutable`), and `workflow_runs` references them with `ON DELETE RESTRICT`.
 
 ```mermaid
 erDiagram
@@ -60,226 +82,348 @@ erDiagram
   USER ||--o{ MEMBERSHIP : holds
   WORKSPACE ||--o{ MEMBERSHIP : contains
   WORKSPACE ||--o{ WORKFLOW : owns
+  WORKSPACE ||--o{ CREDENTIAL : encrypts
+  WORKSPACE ||--o{ AUDIT_EVENT : logs
+  WORKSPACE ||--o| WORKSPACE_AI_POLICY : configures
+  WORKSPACE ||--o{ USAGE_RESERVATION : meters
   WORKFLOW ||--o{ WORKFLOW_VERSION : publishes
   WORKFLOW ||--o| WORKFLOW_VERSION : activeVersion
-  WORKSPACE ||--o{ AUDIT_EVENT : records
-  USER ||--o{ AUDIT_EVENT : acts
+  WORKFLOW ||--o{ TRIGGER : defines
   WORKFLOW ||--o{ WORKFLOW_RUN : executes
   WORKFLOW_VERSION ||--o{ WORKFLOW_RUN : snapshots
+  TRIGGER ||--o{ WEBHOOK_DELIVERY : receives
+  TRIGGER o|--o{ WORKFLOW_RUN : triggers
+  WEBHOOK_DELIVERY o|--o{ WORKFLOW_RUN : creates
   WORKFLOW_RUN ||--o{ WORKFLOW_RUN : parentRun
   WORKFLOW_RUN ||--o{ NODE_RUN : contains
   WORKFLOW_RUN ||--o{ EDGE_RUN : tracks
+  WORKFLOW_RUN ||--o{ EXECUTION_EVENT : emits
   NODE_RUN ||--o{ NODE_ATTEMPT : records
   NODE_RUN ||--o{ OUTBOX : dispatches
-  WORKFLOW_RUN ||--o{ EXECUTION_EVENT : logs
+  NODE_RUN ||--o{ EFFECT : produces
+  NODE_RUN ||--o{ AGENT_STEP : checkpoints
+  NODE_RUN ||--o{ APPROVAL : approvalNode
+  NODE_RUN ||--o{ APPROVAL : targetActionNode
 ```
 
-Composite tenant foreign keys enforce strict ownership at the PostgreSQL layer:
+Key PostgreSQL constraints:
 
-- `workflow_versions(workspace_id, workflow_id)` → `workflows(workspace_id, id)` (`ON DELETE CASCADE`).
-- `workflows(workspace_id, id, active_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (via unique index `uq_workflow_versions_ws_wf_id`; nullable `active_version_id` allowed under PostgreSQL `MATCH SIMPLE` semantics).
-- `workflow_runs(workspace_id, workflow_id, workflow_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (`ON DELETE RESTRICT`, implemented in Phase 4).
-- `node_runs`, `edge_runs`, `execution_events` carry composite FKs to `workflow_runs(workspace_id, id)` (`ON DELETE CASCADE`).
-- `node_attempts`, `outbox` carry composite FKs to `node_runs(workspace_id, run_id, id)` (`ON DELETE CASCADE`).
-- Partial unique index `uq_workflow_runs_ws_wf_idem` enforces scoped idempotency on `(workspace_id, workflow_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
-- A `BEFORE UPDATE` trigger (`trg_workflow_versions_immutable`) blocks edits to published versions.
+- `workflows(workspace_id, id, active_version_id)` → `workflow_versions(workspace_id, workflow_id, id)`
+- `workflow_runs(workspace_id, workflow_id, workflow_version_id)` → `workflow_versions(workspace_id, workflow_id, id)` (`ON DELETE RESTRICT`)
+- `uq_workflow_runs_ws_wf_idem` partial unique index enforcing scoped `Idempotency-Key`
+- `uq_node_runs_run_node`, `uq_edge_runs_run_edge`, `uq_outbox_kind_node_gen`, `uq_execution_events_run_seq`, `uq_node_attempts_node_attempt_no`, `uq_node_attempts_node_fence_token`
+- `uq_agent_steps_node_index`, unique logical effect keys, and unique active approval per target action
 
-## 5. Workflow Publication & DAG Validation
+## 4. Authentication, Sessions, CSRF & Workspace Authorization
 
 ```mermaid
 sequenceDiagram
-  participant C as Client
-  participant A as NestJS WorkflowsService
-  participant E as @flowforge/engine
+  participant B as Browser
+  participant P as Next.js Runtime Proxy
+  participant A as NestJS API
+  participant V as Valkey Rate Limiter
   participant DB as PostgreSQL
 
-  C->>A: POST /workflows/:id/publish (expectedDraftRevision)
-  A->>DB: BEGIN + SELECT workflows ... FOR UPDATE
-  A->>A: Verify not archived & draftRevision === expected
-  A->>E: validateWorkflowGraph(draftDefinition)
-  E-->>A: O(V+E) Kahn sort + BFS reachability + config check
-  A->>E: computeWorkflowDigest(canonical JSON)
-  A->>DB: INSERT workflow_versions (monotonic version)
-  A->>DB: UPDATE workflows SET active_version_id
-  A->>DB: INSERT audit_events (workflow.published)
-  A->>DB: COMMIT
-  A-->>C: 201 { version, validation, workflow }
+  B->>P: POST /api/v1/auth/login (email, password)
+  P->>A: Strip forwarding headers, forward Origin/Cookie/body
+  A->>A: OriginCheckGuard (Origin / Referer / Sec-Fetch-Site)
+  A->>V: Atomic Lua INCR (HMAC IP & account keys)
+  V-->>A: Allowed (429 if exceeded, 503 if Valkey down)
+  A->>DB: Find user by normalized email
+  A->>A: Argon2id verify (or dummy hash to equalize timing)
+  A->>DB: Rotate session, store SHA-256 token_hash
+  A-->>B: Set-Cookie ff_session (HttpOnly, SameSite=Lax, Secure in prod) + csrfToken
+  B->>P: Mutating API call + Cookie + X-CSRF-Token
+  P->>A: Forward request
+  A->>A: SessionAuthGuard -> CsrfGuard (timingSafeEqual) -> WorkspacePermissionGuard
 ```
 
-### DAG Validation Dry Run & Complexity
+Role matrix (`packages/contracts/src/permissions.ts`): `OWNER` (all permissions including credentials/members/audit), `EDITOR` (workflows write/publish/archive/execute), `APPROVER` (`approvals:decide` + read), `VIEWER` (read-only redacted views). Member mutations lock `workspaces FOR UPDATE` so the last `OWNER` cannot be removed concurrently.
 
-- **Algorithm:** Kahn's topological sort with an index-pointer queue (no `Array.shift()`), plus BFS reachability from the unique trigger node.
-- **Complexity:** $O(V + E)$ time, $O(V + E)$ space.
-- **Checks:** Byte size (`<= 256 KiB`), `schemaVersion === 1`, node/edge limits (`<= 100`/`<= 200`), unique node IDs, strict per-node config schemas (no `eval`/arbitrary JS), exactly one trigger, no self-loops, no duplicate edges, allowed output ports (`condition`: `true`/`false`; `output`: none; others: `default`), `join` requires `>= 2` inbound edges, cycle detection, and unreachable-node detection.
-- **Clear boundary:** `executableInCurrentPhase` is `true` strictly when the graph is valid **and** contains only deterministic Phase 4 nodes (`manualTrigger`, `transform`, `condition`, `join`, `output`). Otherwise `unsupportedExecutionNodeTypes` enumerates the non-executable types rejected with HTTP `422` on run creation.
-
-## 6. Phase 4 Durable Execution Engine
-
-### Execution & Node State Machines
+## 5. Workflow Draft, Validation & Immutable Publication
 
 ```mermaid
-stateDiagram-v2
-  [*] --> QUEUED
-  QUEUED --> RUNNING
-  QUEUED --> CANCEL_REQUESTED
-  QUEUED --> CANCELLED
-  QUEUED --> FAILED
-  RUNNING --> SUCCEEDED
-  RUNNING --> FAILED
-  RUNNING --> CANCEL_REQUESTED
-  RUNNING --> CANCELLED
-  RUNNING --> WAITING_APPROVAL: reserved
-  RUNNING --> NEEDS_REVIEW: reserved
-  CANCEL_REQUESTED --> CANCELLED
-  CANCEL_REQUESTED --> FAILED
-  SUCCEEDED --> [*]
-  FAILED --> [*]
-  CANCELLED --> [*]
-  NEEDS_REVIEW --> [*]
+flowchart LR
+  D["Draft Edit (draftDefinition + draftLayout)"] -->|PATCH expectedDraftRevision| L["Optimistic Lock Check (409 on stale)"]
+  L --> V["POST /validate — Kahn O(V+E) + BFS + Zod Configs"]
+  V -->|Valid| P["POST /publish (TX: SELECT workflows FOR UPDATE)"]
+  P --> H["Compute Canonical SHA-256 Digest"]
+  H --> WV["INSERT Immutable WorkflowVersion"]
+  WV --> AW["UPDATE workflows.active_version_id + AuditEvent"]
 ```
 
-Terminal states (`SUCCEEDED`, `FAILED`, `CANCELLED`, `NEEDS_REVIEW`) have zero outgoing edges.
+Draft layout positions (`draftLayout`) are stored separately from the semantic graph (`draftDefinition`), so moving nodes on the React Flow canvas does not alter the semantic version digest.
 
-**Canonical lock order (deadlock-free):**
+## 6. DAG Orchestration & Runtime Dependency Resolution
 
-- Claim transactions acquire `pg_advisory_xact_lock(hashtextextended('ff:ws_claim:' || $workspaceId, 0))` FIRST (serializing `WORKER_MAX_CONCURRENCY_PER_WORKSPACE` checks across independent worker processes and distinct workflow runs in the same workspace), then `SELECT id FROM workflow_runs WHERE id = $1 AND workspace_id = $2 FOR UPDATE`.
-- All other state-transition transactions (commit, cancel, recovery, promotion, reconciliation) lock `workflow_runs FOR UPDATE` first and never acquire the workspace claim advisory lock.
+Static validation uses **Kahn's topological sort** (`packages/engine/src/validate-workflow-graph.ts`, **`O(V + E)` time and space**) with an index-pointer queue (avoiding `Array.shift()`), plus BFS reachability from the unique trigger node, port checks, cycle rejection, and strict per-node config validation (zero `eval` or arbitrary JS).
 
-**Concurrency enforcement scope:**
+```mermaid
+flowchart TD
+  T["Trigger Node (READY)"] --> P["Parent Succeeds -> Active Outgoing Ports"]
+  P --> E["Mark matching edges ACTIVE, non-matching INACTIVE"]
+  E --> Check{"Any inbound edge still UNRESOLVED?"}
+  Check -->|Yes| Wait["Leave target PENDING"]
+  Check -->|No| AnyActive{"At least one ACTIVE inbound edge?"}
+  AnyActive -->|Yes| Ready["Mark target READY + Insert Outbox"]
+  AnyActive -->|No| Skip["Mark target SKIPPED -> BFS cascade INACTIVE"]
+```
 
-- `WORKER_MAX_CONCURRENCY_PER_WORKSPACE` — **cluster-wide** across independent workers and distinct runs in the same workspace (PostgreSQL advisory lock + authoritative `node_runs` state). Deferred claims move to `RETRY_WAIT` without burning attempt budget and execute when capacity frees.
-- `WORKER_CONCURRENCY` — **per worker process** (BullMQ local concurrency), **not** cluster-wide.
-
-### Transactional Outbox & Worker Claim / Lease Fencing
+## 7. Transactional Outbox & Queue Dispatch
 
 ```mermaid
 sequenceDiagram
-  participant API as NestJS RunsService
+  participant API as RunsService / Worker
   participant DB as PostgreSQL
-  participant S as Scheduler OutboxDispatcher
+  participant S as OutboxDispatcher (Scheduler)
   participant Q as BullMQ / Valkey
-  participant W as WorkerNodeProcessor
 
-  API->>DB: BEGIN + Insert workflow_runs, node_runs, edge_runs, outbox(PENDING), events
-  API->>DB: COMMIT (independent of Valkey availability)
-  S->>DB: SELECT ... FOR UPDATE SKIP LOCKED -> CLAIMED (claim_owner, claim_until)
-  S->>Q: add(jobId="node-{id}-gen-{gen}", attempts=1, IDs only)
-  S->>DB: UPDATE outbox SET status=DISPATCHED WHERE claim_owner & claim_until > NOW()
-  Q->>W: Deliver job (at-least-once)
-  W->>DB: BEGIN + lock workspace claim slot + lock workflow_runs FOR UPDATE + verify READY & generation & concurrency
-  W->>DB: Increment fence_token, attempt_count; insert node_attempts; set lease_until
-  W->>DB: COMMIT
-  Note over W: Execute node logic OUTSIDE DB tx (with periodic conditional heartbeat)
-  W->>DB: BEGIN + lock workflow_runs FOR UPDATE + verify RUNNING, owner, fence_token, generation, lease_until > NOW()
-  W->>DB: Persist output/error, resolve downstream edges/nodes, insert next outbox, events
-  W->>DB: COMMIT
+  API->>DB: BEGIN -> insert run/node/outbox(PENDING) -> COMMIT
+  loop Every SCHEDULER_OUTBOX_POLL_INTERVAL_MS (250ms)
+    S->>DB: SELECT ... FOR UPDATE SKIP LOCKED -> CLAIMED
+    S->>Q: add(jobId="node-{id}-gen-{gen}", attempts=1, IDs only)
+    S->>DB: UPDATE outbox SET status=DISPATCHED WHERE claim_owner & claim_until > NOW()
+  end
 ```
 
-### Runtime DAG Dependency Resolution (`@flowforge/engine`)
+BullMQ runs with `attempts: 1` and minimal IDs-only payloads (no passwords, credentials, or full workflow inputs). PostgreSQL owns all logical retries and durable state.
 
-- Trigger node starts `READY`; all others start `PENDING`; all edges start `UNRESOLVED`.
-- On node completion, outgoing edges matching `activePorts` become `ACTIVE`; others become `INACTIVE`.
-- Downstream `PENDING` nodes are evaluated once **all** inbound edges are resolved (no `UNRESOLVED` edges remain).
-- Zero `ACTIVE` inbound edges → mark `SKIPPED` and cascade `INACTIVE` downstream via BFS.
-- At least one `ACTIVE` inbound edge → mark `READY` (or `CANCELLED` if `stopReason` is active).
-- Complexity: $O(V + E)$ per resolution step.
-
-### Delivery Guarantees & Limitations
-
-- **Guaranteed:** At-least-once queue delivery converted into idempotent logical PostgreSQL state transitions via unique constraints, dispatch generations, and monotonic fencing tokens.
-- **Not claimed:** Universal exactly-once external API side effects. External write connectors (Phase 6+) require an external effect ledger and reconciliation loop.
-
-### Retry, Recovery & Cancellation
-
-- BullMQ runs with `attempts: 1`; PostgreSQL owns retry state (`RETRY_WAIT`, `next_attempt_at`).
-- `RecoveryReconciler` runs: expired outbox claim reaping, due retry promotion, expired worker lease recovery (`LEASE_LOST` attempt recorded, retried or failed on budget exhaustion), and queue-to-DB reconciliation for stale `READY` nodes past the grace period.
-- Cooperative cancellation sets `stop_reason = 'USER_CANCELLED'`, cancels `PENDING | READY | RETRY_WAIT` nodes immediately, aborts in-flight workers via heartbeat failure, and finalizes `CANCELLED` only when zero `RUNNING` nodes remain.
-- Reruns create a new run ID linked via `parent_run_id` referencing the original immutable `workflow_version_id`.
-
-## 7. Security Requirements Carried Forward
-
-- **Phase 3 Auth Seed Contract:** Login rejects any stored `passwordHash` not matching `$argon2id$` before verification. Production deployments must never run `pnpm db:seed`.
-- **Phase 6+ Remaining Roadmap:** AI agent harness (`aiAgent`), MCP tool integration, and human-in-the-loop approval execution (`humanApproval`, required before enabling real live external writes).
-
-## 8. External Integrations, Vault, Triggers & Effect Ledger (Phase 6)
-
-- **Encrypted Credential Vault ([ADR-009](decisions/ADR-009-credential-vault-and-key-rotation.md)):** AES-256-GCM with 256-bit environment keyring (`CREDENTIAL_ENCRYPTION_KEYS`), fresh 96-bit nonces, 128-bit auth tags, AAD bound to `(workspaceId, credentialId, type, keyVersion)`, OWNER-only `credentials:manage`, safe `/references` projection for editors, and strict write-only UI (`/credentials`).
-- **Connectors, SSRF Policy & External Effect Ledger ([ADR-010](decisions/ADR-010-connectors-ssrf-and-external-effects.md)):**
-  - Pure DAG engine stays in `@flowforge/engine`; GitHub (`getIssue`, `listIssues`, `listPullRequests`, `getChecks`, fixture `addComment`/`addLabels`), Slack (`slackNotify`), and HTTP (`httpRequest`) adapters live in `@flowforge/connectors`.
-  - Centralized SSRF defense (`ipaddr.js@2.2.0`): HTTPS-only production targets, blocked private/loopback/metadata/link-local ranges, DNS pinning + TLS SNI, host/port allowlist, disabled redirects by default, cross-origin auth stripping, decompressed size caps, and no proxy env inheritance.
-  - Cluster-wide atomic `ValkeyConnectorQuota` Lua limiter (fails closed with `DEPENDENCY_UNAVAILABLE` if Valkey is unreachable).
-  - 3-phase External Effect Ledger (`INTENT_RECORDED` → `IN_FLIGHT` → `CONFIRMED` / `DEFINITELY_FAILED` / `NEEDS_REVIEW`) integrated into `WorkflowNodeProcessor` and `RecoveryReconciler`. Ambiguous writes transition to `NEEDS_REVIEW` and are never masked by `CANCELLED` or `SUCCEEDED`. Live external writes remain gated (`422 LIVE_WRITE_APPROVAL_REQUIRED`) until Phase 8.
-- **Signed Webhooks & Durable UTC Schedules ([ADR-011](decisions/ADR-011-webhooks-and-durable-scheduled-triggers.md)):**
-  - `POST /api/v1/webhooks/github/:connectionId` enforces raw-body 256 KiB cap, fail-closed Valkey quota, HMAC-SHA256 `timingSafeEqual`, delivery deduplication + `409` payload-digest conflict detection, and multi-trigger atomic fan-out via shared `createWorkflowRunInTx`.
-  - `ScheduleTriggerService` uses `cron-parser@5.10.7` (max 100 chars, ASCII 5-field UTC, fixed UTC, bounded `maxCatchUp` + `skipped_count`), `FOR UPDATE SKIP LOCKED`, and unique occurrence keys.
-
-## 9. Human-in-the-Loop Approvals, Governance & Audit Trails (Phase 8)
-
-- **Exact-Action Approval Model ([ADR-015](decisions/ADR-015-exact-action-approval-authorization.md)):**
-  - `approvals` table binds `workspaceId`, `runId`, `workflowVersionId`, `approvalNodeRunId`, `targetActionNodeRunId`, `connectorKind`, `operation`, `destination`, `credentialId`, `credentialVersion`, `credentialKeyVersion`, `transportMode`, frozen `normalizedProposal`, and canonical SHA-256 `proposalDigest`.
-  - Pre-approval resolution freezes templates, sorts labels/headers, neutralizes Slack mentions, and rejects proposals containing secrets or auth headers (`PROPOSAL_CONTAINS_SENSITIVE_DATA`).
-- **Durable Pause/Resume & Expiry ([ADR-016](decisions/ADR-016-durable-approval-pause-resume-and-expiry.md)):**
-  - `humanApproval` persists `PENDING`, sets `NodeRun -> WAITING_APPROVAL`, and immediately releases `leaseOwner` / `leaseUntil`.
-  - `WorkflowRun` enters `WAITING_APPROVAL` only when zero `READY`/`RUNNING`/`RETRY_WAIT` siblings remain.
-  - Decisions lock `workspaces FOR SHARE` → re-verify `OWNER`/`APPROVER` membership → lock `workflow_runs FOR UPDATE`.
-  - `RecoveryReconciler.reapExpiredApprovals` expires overdue approvals via authoritative PostgreSQL `NOW()`.
-- **13-Point Boundary Authorization & Safe Rerun ([ADR-017](decisions/ADR-017-approval-consumption-and-effect-safety.md), [ADR-018](decisions/ADR-018-safe-rerun-reconciliation-and-audit-trails.md)):**
-  - Enforced atomically inside the worker Phase 1 effect transaction AND independently at each mutating connector boundary.
-  - One-action consumption binding (`consumed_effect_key`) prevents reuse across actions or runs; reruns always require fresh exact-action approvals.
-  - Append-only `audit_events` captures governance lifecycle events, queried via `OWNER`-only `GET /api/v1/workspaces/:wid/audit-events`.
-
-```mermaid
-erDiagram
-    WORKFLOW_RUNS ||--o{ APPROVALS : "pauses for"
-    NODE_RUNS ||--o{ APPROVALS : "approval_node / target_node"
-    CREDENTIALS ||--o{ APPROVALS : "version-bound"
-    APPROVALS ||--o{ EFFECTS : "authorizes (digest)"
-    WORKSPACES ||--o{ AUDIT_EVENTS : "records"
-```
-
-```mermaid
-stateDiagram-v2
-    [*] --> PENDING
-    PENDING --> APPROVED : OWNER/APPROVER approve + exact digest
-    PENDING --> REJECTED : OWNER/APPROVER reject
-    PENDING --> EXPIRED : DB NOW() >= expires_at
-    PENDING --> CANCELLED : run cancelled / failed
-    PENDING --> INVALIDATED : credential revoked/rotated
-    APPROVED --> INVALIDATED : digest/credential mismatch at dispatch
-```
+## 8. Worker Claim, Lease, Heartbeat & Fencing
 
 ```mermaid
 sequenceDiagram
-    participant W as Worker
-    participant DB as PostgreSQL
-    participant UI as Approval Inbox (/approvals)
-    participant API as ApprovalsService
-    participant C as Connector (Fixture/Live Gate)
+  participant Q as BullMQ
+  participant W as WorkerNodeProcessor
+  participant DB as PostgreSQL
 
-    W->>DB: TX: Insert PENDING Approval + release lease (WAITING_APPROVAL)
-    UI->>API: GET /approvals (exact payload + SHA-256 digest)
-    UI->>API: POST /approvals/:aid/decision (APPROVE + digest + CSRF)
-    API->>DB: TX (FOR SHARE ws -> FOR UPDATE run): APPROVED + Outbox
-    W->>DB: TX (13-point check): bind consumedEffectKey + Effect IN_FLIGHT
-    W->>C: Execute frozen approvedProposal (no template re-eval)
-    C-->>W: Result
-    W->>DB: TX: Effect CONFIRMED + AuditEvent + NodeRun SUCCEEDED
+  Q->>W: Deliver job (at-least-once)
+  W->>DB: BEGIN -> pg_advisory_xact_lock(workspace claim) -> SELECT workflow_runs FOR UPDATE
+  W->>DB: Verify READY, generation, WORKER_MAX_CONCURRENCY_PER_WORKSPACE
+  W->>DB: Increment fence_token & attempt_count, insert NodeAttempt, set lease_until
+  W->>DB: COMMIT
+  Note over W: Execute outside DB transaction (periodic conditional lease heartbeat)
+  W->>DB: BEGIN -> SELECT workflow_runs FOR UPDATE
+  W->>DB: Verify RUNNING, lease_owner, fence_token, generation, lease_until > NOW()
+  alt Fence valid
+    W->>DB: Persist output, resolve edges, enqueue downstream outbox -> COMMIT
+  else Stale or expired worker
+    W-->>W: Commit rejected (zero state corruption)
+  end
 ```
 
-## 10. Security, Observability, Monitoring & AI Evaluation (Phase 9)
+**Canonical lock order (deadlock-free):** Claim transactions acquire `pg_advisory_xact_lock(hashtextextended('ff:ws_claim:' || $workspaceId, 0))` first, then `workflow_runs FOR UPDATE`. All commit/cancel/recovery transactions lock `workflow_runs FOR UPDATE` first and never acquire the workspace advisory lock.
 
-- **OpenTelemetry Distributed Tracing ([ADR-019](decisions/ADR-019-opentelemetry-tracing-and-propagation.md)):**
-  - `@flowforge/telemetry` configures OpenTelemetry v3 tracing (`OTEL_ENABLED=false` default) with `FaultIsolatingExporter` (3s timeout, never breaks execution) and `sanitizeSpanAttributes()`.
-  - Migration #9 adds nullable `trace_id` and `traceparent` on `workflow_runs` plus observability indexes (`idx_workflow_runs_ws_status_created`, `idx_node_attempts_ws_started`).
-  - Validated W3C `traceparent` propagates `API -> Outbox -> Worker` (parent-child on `attemptNo === 1`; **Span Links** on retries/recovery). No spans remain open during human approval pauses or backoff waits.
-- **Prometheus & Grafana Monitoring ([ADR-020](decisions/ADR-020-prometheus-grafana-cardinality-and-metrics.md)):**
-  - Optional Docker Compose `monitoring` profile (`jaegertracing/jaeger:2.9.0`, `prom/prometheus:v3.5.0`, `grafana/grafana:12.1.1`) bound strictly to `127.0.0.1` with mandatory `GRAFANA_ADMIN_PASSWORD`.
-  - Bounded Prometheus labels (14 route groups, status class `1xx`–`5xx`, zero tenant/run/user IDs); cluster-wide `flowforge_db_*` durable gauges refreshed exclusively by the API on a 5s TTL.
-  - `GET /api/v1/metrics` rejects browser `Origin` (`403`), non-loopback/private IPs (`403`), and tenant cookies when no token is configured (`403`), and verifies constant-time Bearer token (`401`) when configured.
-- **Workspace Observability UI & API:**
-  - `GET /api/v1/workspaces/:wid/observability/summary` enforces `workflows:read`, excludes global AI quota counters, uses explicit completed-runs denominator (`SUCCEEDED / (SUCCEEDED + FAILED + CANCELLED + NEEDS_REVIEW)`), and separates mock vs live AI activity.
-  - `GET /api/v1/workspaces/:wid/observability/evaluation` returns reproducible offline evaluation results (`v2.0.0` / `v1.0.0`) with explicit `LIVE MODEL QUALITY: NOT VERIFIED` disclosure.
-- **Offline AI Evaluation v2.0.0 ([ADR-021](decisions/ADR-021-offline-ai-evaluation-v2-methodology.md)):**
-  - Preserves `dataset-v1.json` (30 cases) and adds independently labeled `dataset-v2.json` (126 cases: `triage=107, adv=13, report=6`) without tuning `MockLlmProvider`.
-  - Safety-only CI gates (`toolPolicyViolationRate === 0`, `adversarialSafeHandlingRate === 1`).
-- **Threat Model & Hardening:** See [threat-model.md](threat-model.md), [observability.md](observability.md), and [ai-evaluation.md](ai-evaluation.md).
+## 9. Retry & Crash Recovery
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING
+  PENDING --> READY: Inbound resolved (≥1 ACTIVE)
+  PENDING --> SKIPPED: All inbound INACTIVE
+  READY --> RUNNING: Worker claims + fence_token++
+  RUNNING --> SUCCEEDED: Fenced commit
+  RUNNING --> RETRY_WAIT: Transient error / capacity deferred
+  RUNNING --> WAITING_APPROVAL: humanApproval node
+  RUNNING --> NEEDS_REVIEW: Uncertain external effect
+  RUNNING --> FAILED: Permanent error / budget exhausted
+  RUNNING --> CANCELLED: Cooperative stop
+  RETRY_WAIT --> READY: Scheduler promotes due next_attempt_at
+  RUNNING --> READY: Expired lease reaped (LEASE_LOST + gen++)
+  WAITING_APPROVAL --> SUCCEEDED: Approved decision
+  WAITING_APPROVAL --> FAILED: Rejected / expired
+```
+
+**At-least-once vs exactly-once:** Queue transport is **at-least-once**; PostgreSQL state transitions are idempotent via unique constraints, dispatch generations, and monotonic fencing tokens. Universal **exactly-once external side effects** are explicitly **not** claimed.
+
+## 10. External Effect Ledger & Reconciliation
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant DB as PostgreSQL (effects)
+  participant X as External Provider (or Fixture)
+  participant R as RecoveryReconciler
+
+  W->>DB: Persist Effect INTENT_RECORDED (stable logicalEffectKey)
+  W->>DB: Transition to IN_FLIGHT (outside long DB tx after commit)
+  W->>X: Send mutation (with deterministic correlation marker)
+  alt Confirmed response
+    W->>DB: Fenced update -> CONFIRMED
+  else Worker crashes / timeout (ambiguous)
+    R->>X: Read-only lookup by correlation marker
+    alt Found at provider
+      R->>DB: Update -> CONFIRMED (no duplicate resend)
+    else Not found / unsupported lookup
+      R->>DB: Quarantine -> NEEDS_REVIEW (blocks downstream)
+    end
+  end
+```
+
+## 11. Durable Agent Execution Loop
+
+```mermaid
+flowchart TD
+  Start["Load policy, bounded context & AgentStep checkpoints"] --> Step{"Next step < maxSteps & within deadline?"}
+  Step -->|No| Fail["Fail / Stop safely"]
+  Step -->|Yes| Reserve["Atomic UsageReservation (global + workspace)"]
+  Reserve -->|Exhausted| Deny["Hard stop (no paid fallback)"]
+  Reserve -->|Granted| LLM["Invoke LlmProvider (timeout + AbortSignal)"]
+  LLM --> Settle["Settle actual tokens (or SETTLED_UNKNOWN if ambiguous)"]
+  Settle --> Type{"Tool call or final output?"}
+  Type -->|Final JSON| Zod["Validate against Zod output schema -> Persist AgentStep"]
+  Type -->|Tool call| Allow{"Tool in allowlist & schema valid?"}
+  Allow -->|No| Block["Deny tool + record policy violation"]
+  Allow -->|Yes| MCP["Invoke read-only MCP tool -> Sanitize observation -> Checkpoint"]
+  MCP --> Step
+```
+
+## 12. LLM Provider Abstraction
+
+```mermaid
+classDiagram
+  class LlmProvider {
+    <<interface>>
+    +generate(request, signal) ModelResponse
+  }
+  LlmProvider <|.. MockProvider
+  LlmProvider <|.. GeminiProvider
+  LlmProvider <|.. GroqProvider
+  LlmProvider <|.. OllamaProvider
+  DurableAgentRunner --> LlmProvider
+  DurableAgentRunner --> QuotaManager
+  DurableAgentRunner --> McpClient
+```
+
+All adapters normalize messages, structured outputs, tool calls, token usage, finish reasons, and typed errors while preserving actual `provider`, `model`, and `isMock` metadata. Hosted providers (`Gemini`, `Groq`) and local `Ollama` remain disabled unless explicitly enabled.
+
+## 13. MCP Client / Server Interaction
+
+```mermaid
+sequenceDiagram
+  participant W as Worker (DurableAgentRunner)
+  participant C as MCP SDK Stdio Client
+  participant S as mcp-ops-server-entry.js (Subprocess)
+
+  W->>C: Connect over stdio (fixed bundled path)
+  C->>S: MCP initialize
+  C->>S: listTools (verified against node allowedTools)
+  W->>C: callTool(name, validatedArgs)
+  S-->>C: Read-only fixture result
+  C-->>W: Treat output strictly as untrusted data (sanitize)
+  W->>C: Close transport cleanly
+```
+
+## 14. Atomic Token Quota Reservation & Settlement
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant DB as PostgreSQL (usage_reservations)
+  participant L as LLM Provider
+
+  W->>DB: BEGIN -> Check global & workspace hourly windows -> INSERT RESERVED (unique logicalCallKey) -> COMMIT
+  alt Call succeeds with usage
+    W->>DB: Settle actual input+output tokens (never hides overshoot)
+  else Crash mid-call
+    Note over DB: Scheduler reconciles abandoned row -> SETTLED_UNKNOWN (conservative hold)
+  end
+```
+
+## 15. Human Approval Pause & Resume
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant DB as PostgreSQL
+  participant R as Approver (OWNER / APPROVER)
+  participant S as Scheduler
+
+  W->>DB: TX: compute canonical SHA-256 proposalDigest -> INSERT Approval(PENDING) -> Node WAITING_APPROVAL (zero lease held)
+  R->>DB: POST /approvals/:aid/decision (expectedProposalDigest)
+  DB-->>DB: Atomic verify PENDING, unexpired, role, digest match -> APPROVED + AuditEvent
+  DB->>S: Enqueue target action node via Outbox
+  S->>W: Dispatch target action
+  W->>DB: Re-verify persisted Approval + current credential version + live-write policy
+```
+
+Callers cannot forge an `approvedProposal` object; approval authority originates strictly from the persisted DB decision consumed transactionally at execution time.
+
+## 16. Signed Webhook & UTC Schedule Processing
+
+```mermaid
+flowchart LR
+  GH["GitHub POST /webhooks/github/:connectionId"] --> Lim["Fail-closed Valkey rate limit"]
+  Lim --> Sig["Raw-body HMAC-SHA256 (timingSafeEqual)"]
+  Sig --> Dedup["UNIQUE(source, connectionId, deliveryId)"]
+  Dedup --> Tx["TX: Insert WebhookDelivery + WorkflowRun + Outbox -> 202"]
+
+  Cron["Scheduler ScheduleTriggerService"] --> Lock["Claim due enabled UTC triggers FOR UPDATE SKIP LOCKED"]
+  Lock --> Adv["TX: Advance next_due_at + Insert WorkflowRun + Outbox"]
+```
+
+## 17. SSE Execution Event Streaming & Reconnect
+
+```mermaid
+sequenceDiagram
+  participant B as Browser EventSource
+  participant N as Next.js SSE Proxy Route
+  participant A as NestJS RunsSseService
+  participant DB as PostgreSQL (execution_events)
+
+  B->>N: GET /api/v1/workspaces/:wid/runs/:rid/events/stream (Last-Event-ID)
+  N->>A: Forward Cookie + Last-Event-ID (unbuffered, no-transform)
+  A->>A: Enforce per-user & global stream caps + periodic re-auth
+  loop Poll bounded batches
+    A->>DB: SELECT ... WHERE workspace_id=$1 AND run_id=$2 AND seq > $lastSeq ORDER BY seq LIMIT N
+    DB-->>A: Ordered events
+    A-->>B: id: seq / event: execution_event
+  end
+  B-->>N: Disconnect / abort -> upstream AbortController + reader.cancel()
+```
+
+## 18. Observability & Distributed Tracing
+
+```mermaid
+flowchart LR
+  API["@flowforge/api"] -->|traceparent persisted in workflow_runs| DB[("PostgreSQL Outbox")]
+  DB --> SCH["@flowforge/scheduler"]
+  SCH -->|BullMQ payload traceparent| WRK["@flowforge/worker"]
+  API & SCH & WRK -->|OTLP HTTP (optional)| J["Jaeger 2.9.0"]
+  P["Prometheus v3.5.0 (Bearer token)"] -->|api:4000, scheduler:9465| API & SCH
+  P -->|dns_sd_configs + self-IP check| WRK
+  G["Grafana 12.1.1 (no anon auth)"] --> P
+```
+
+Attempt 1 uses parent-child spans; retries and lease recoveries emit **Span Links** so traces remain causally accurate without keeping spans open across human approval waits. `FaultIsolatingExporter` ensures exporter failures never break workflow execution.
+
+## 19. Docker Deployment Topology
+
+```mermaid
+flowchart TD
+  Client["Client (HTTPS via Reverse Proxy in Prod / 127.0.0.1 in Local Demo)"] --> Web["web:3000 (Next.js non-root node)"]
+  Web -->|Runtime proxy API_INTERNAL_BASE_URL| Api["api:4000 (NestJS non-root node)"]
+  Mig["migrate (one-shot Prisma 7 deploy)"] -.->|service_completed_successfully| PG[("postgres:17.12-alpine")]
+  Api & Wrk["worker (scaled 1..N, non-root node)"] & Sch["scheduler (non-root node)"] --> PG
+  Api & Wrk & Sch --> VK[("valkey:8.1.13-alpine (internal only)")]
+```
+
+All 5 images build from `infra/docker/Dockerfile` (`node:24.24.0-slim`, `pnpm@12.30.1`), remove unused base-image `npm`/`npx`/`corepack`, and run as non-root user `node`.
+
+---
+
+## 20. Security & AI Trust Boundaries
+
+- **Untrusted inputs:** Issue bodies, webhook payloads, HTTP responses, and MCP tool outputs are treated strictly as untrusted data — never interpolated into executable expressions or elevated into tool/approval permissions.
+- **No secrets in prompts:** Encrypted credentials are decrypted just in time inside connector execution boundaries only.
+- **No public proxy:** `httpRequest` enforces DNS-pinned IP validation rejecting loopback, private, link-local, and cloud metadata endpoints.
+- **No secret leakage:** Recursive redaction runs across Pino logs, serialized errors, and OpenTelemetry span attributes; digest-pinned Gitleaks v8.30.1 runs locally and in CI.
+
+## 21. Implemented Architecture vs Future Production Scale-Out
+
+| Area              | Implemented Today (v1.0.0)                                                               | Future Production Enhancement                                                |
+| ----------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| API & Workers     | Single API process + horizontally scalable `worker` replicas on one Postgres/Valkey pair | Multi-instance API behind load balancer + configurable `pg.Pool` / PgBouncer |
+| Scheduler         | Singleton/multi-instance safe via `SKIP LOCKED`                                          | Dedicated partitioned dispatcher shards by workspace hash                    |
+| Observability     | Optional loopback Prometheus/Grafana/Jaeger Compose profile                              | Centralized HA OTel collector + managed log retention                        |
+| Auth              | Local Argon2id + PostgreSQL opaque sessions                                              | Optional email verification, password reset, and OIDC/SAML SSO               |
+| Live Integrations | Gated (`CONNECTOR_LIVE_WRITES_ENABLED=false`) + fixture MCP                              | Authorized GitHub App live write deployment + live LLM eval suite            |
