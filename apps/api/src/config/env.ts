@@ -135,6 +135,8 @@ export const ApiEnvSchema = z
       ),
     OTEL_TRACES_SAMPLER_RATIO: z.coerce.number().min(0).max(1).default(1),
     METRICS_SCRAPE_TOKEN: z.string().trim().default(''),
+    METRICS_ADDITIONAL_TRUSTED_HOSTS: z.string().trim().default(''),
+    METRICS_ALLOW_SELF_IP_HOST: BooleanStringSchema.default(false),
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV === 'production' && !data.SESSION_COOKIE_SECURE) {
@@ -205,6 +207,8 @@ export interface ApiConfig {
   readonly otelExporterEndpoint: string;
   readonly otelSampleRatio: number;
   readonly metricsScrapeToken: string;
+  readonly metricsAdditionalTrustedHosts: readonly string[];
+  readonly metricsAllowSelfIpHost: boolean;
 }
 
 function parseCsvList(raw: string): string[] {
@@ -274,5 +278,7 @@ export function loadApiEnv(rawEnv: Record<string, string | undefined> = process.
     otelExporterEndpoint: parsed.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelSampleRatio: parsed.OTEL_TRACES_SAMPLER_RATIO,
     metricsScrapeToken: parsed.METRICS_SCRAPE_TOKEN,
+    metricsAdditionalTrustedHosts: parseCsvList(parsed.METRICS_ADDITIONAL_TRUSTED_HOSTS),
+    metricsAllowSelfIpHost: parsed.METRICS_ALLOW_SELF_IP_HOST,
   };
 }

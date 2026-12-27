@@ -40,7 +40,13 @@
     "db:migrate:deploy": "pnpm --filter @flowforge/database db:migrate:deploy",
     "db:migrate:status": "pnpm --filter @flowforge/database db:migrate:status",
     "db:seed": "pnpm --filter @flowforge/database db:seed",
-    "queue:smoke": "pnpm --filter @flowforge/worker smoke"
+    "queue:smoke": "pnpm --filter @flowforge/worker smoke",
+    "docker:build": "docker compose -f docker-compose.full.yml build",
+    "docker:isolated:env": "node scripts/generate-deploy-env.mjs --out .env.isolated --token-file infra/monitoring/prometheus/.metrics_scrape_token.isolated",
+    "docker:isolated:up": "docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml up -d",
+    "docker:isolated:down": "docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml --profile monitoring down -v --remove-orphans",
+    "bench:run": "node benchmarks/run-benchmarks.mjs",
+    "bench:recovery": "node benchmarks/recovery-experiments.mjs"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",

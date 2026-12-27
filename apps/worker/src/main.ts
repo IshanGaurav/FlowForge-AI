@@ -51,6 +51,8 @@ async function bootstrap(): Promise<void> {
           host: config.metricsBindHost,
           token: config.metricsScrapeToken,
           nodeEnv: config.nodeEnv,
+          additionalTrustedHosts: config.metricsAdditionalTrustedHosts,
+          allowSelfIpHost: config.metricsAllowSelfIpHost,
           metrics,
           logger,
         })

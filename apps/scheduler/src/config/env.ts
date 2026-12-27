@@ -65,6 +65,11 @@ export const SchedulerEnvSchema = z.object({
     ),
   OTEL_TRACES_SAMPLER_RATIO: z.coerce.number().min(0).max(1).default(1),
   METRICS_SCRAPE_TOKEN: z.string().trim().default(''),
+  METRICS_ADDITIONAL_TRUSTED_HOSTS: z.string().trim().default(''),
+  METRICS_ALLOW_SELF_IP_HOST: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
   METRICS_BIND_HOST: z.enum(['127.0.0.1', '0.0.0.0']).default('127.0.0.1'),
   SCHEDULER_METRICS_PORT: z.coerce.number().int().min(0).max(65535).default(0),
 });
@@ -93,6 +98,8 @@ export interface SchedulerConfig {
   readonly otelExporterEndpoint: string;
   readonly otelSampleRatio: number;
   readonly metricsScrapeToken: string;
+  readonly metricsAdditionalTrustedHosts: readonly string[];
+  readonly metricsAllowSelfIpHost: boolean;
   readonly metricsBindHost: '127.0.0.1' | '0.0.0.0';
   readonly metricsPort: number;
 }
@@ -125,6 +132,10 @@ export function loadSchedulerEnv(
     otelExporterEndpoint: parsed.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelSampleRatio: parsed.OTEL_TRACES_SAMPLER_RATIO,
     metricsScrapeToken: parsed.METRICS_SCRAPE_TOKEN,
+    metricsAdditionalTrustedHosts: parsed.METRICS_ADDITIONAL_TRUSTED_HOSTS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    metricsAllowSelfIpHost: parsed.METRICS_ALLOW_SELF_IP_HOST,
     metricsBindHost: parsed.METRICS_BIND_HOST,
     metricsPort: parsed.SCHEDULER_METRICS_PORT,
   };

@@ -214,4 +214,12 @@ export class ApiConfigService {
   get metricsScrapeToken(): string {
     return this.config.metricsScrapeToken;
   }
+
+  get metricsAdditionalTrustedHosts(): readonly string[] {
+    return this.config.metricsAdditionalTrustedHosts;
+  }
+
+  get metricsAllowSelfIpHost(): boolean {
+    return this.config.metricsAllowSelfIpHost;
+  }
 }

@@ -26,9 +26,12 @@ export class MetricsController {
     const auth = authorizeMetricsScrapeRequest({
       headers: req.headers,
       remoteAddress: req.socket?.remoteAddress,
+      localAddress: req.socket?.localAddress,
       expectedToken: this.config.metricsScrapeToken,
       bindHost: this.config.host,
       nodeEnv: this.config.nodeEnv,
+      additionalTrustedHosts: this.config.metricsAdditionalTrustedHosts,
+      allowSelfIpHost: this.config.metricsAllowSelfIpHost,
     });
     if (!auth.allowed) {
       if (auth.status === 401) {

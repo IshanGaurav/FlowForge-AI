@@ -14,6 +14,7 @@ coverage/
 test-results/
 playwright-report/
 packages/agent/eval-reports/
+benchmarks/results/
 
 # Environment & secrets (never commit real secrets)
 .env
@@ -25,6 +26,7 @@ packages/agent/eval-reports/
 *.p12
 *.pfx
 infra/monitoring/prometheus/.metrics_scrape_token
+infra/monitoring/prometheus/.metrics_scrape_token.*
 
 # Logs & temp files
 logs/

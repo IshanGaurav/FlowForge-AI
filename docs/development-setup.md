@@ -99,6 +99,22 @@ pnpm build
 
 > **Credential Vault Key:** Copy `.env.example` to `.env` and populate `CREDENTIAL_ENCRYPTION_KEYS` with a base64-encoded 32-byte key (e.g., `v1:<base64>`). Never commit `.env` or print generated keys. CI generates a disposable encryption key per run using `openssl rand -base64 32`.
 
+## 6b. Containerized Deployment & Local Benchmarking (Phase 10)
+
+For running the entire 4-app platform inside Docker without touching host-based dev volumes (`flowforge-postgres` / `flowforge-valkey`):
+
+```bash
+pnpm docker:isolated:env
+pnpm docker:build
+pnpm docker:isolated:up
+node benchmarks/smoke-deployment.mjs
+pnpm bench:run
+pnpm bench:recovery
+pnpm docker:isolated:down
+```
+
+See [Deployment Guide](deployment.md), [Benchmarks Report](benchmarks.md), and [benchmarks/README.md](../benchmarks/README.md).
+
 ## 7. Running Locally & Manual Browser Verification
 
 Start all four processes in watch mode:

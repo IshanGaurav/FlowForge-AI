@@ -1,0 +1,329 @@
+# FlowForge AI — Strictly Isolated Benchmark, Deployment & Recovery Stack
+#
+# Uses ZERO hardcoded container names, project-scoped volumes/networks, and
+# non-conflicting loopback ports so it NEVER collides with the developer's
+# `flowforge-postgres` (5433), `flowforge-valkey` (6379), or dev volumes.
+#
+# Usage:
+#   node scripts/generate-deploy-env.mjs --out .env.isolated --token-file infra/monitoring/prometheus/.metrics_scrape_token.isolated
+#   docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml up -d
+#
+# Note: Runs with NODE_ENV=test and SESSION_COOKIE_SECURE=false strictly for
+# loopback-only HTTP automated testing. Production strictness (NODE_ENV=production
+# requiring SESSION_COOKIE_SECURE=true) is unchanged and verified separately.
+
+name: flowforge-isolated
+
+x-iso-common-env: &iso-common-env
+  NODE_ENV: ${ISOLATED_NODE_ENV:-test}
+  LOG_LEVEL: ${LOG_LEVEL:-warn}
+  DATABASE_URL: postgresql://${POSTGRES_USER:-flowforge_iso}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-flowforge_iso}?schema=public
+  VALKEY_URL: redis://valkey:6379
+  CREDENTIAL_ENCRYPTION_KEY_VERSION: ${CREDENTIAL_ENCRYPTION_KEY_VERSION:-v1}
+  CREDENTIAL_ENCRYPTION_KEYS: ${CREDENTIAL_ENCRYPTION_KEYS:?CREDENTIAL_ENCRYPTION_KEYS is required}
+  CONNECTOR_FIXTURE_MODE_ENABLED: 'true'
+  CONNECTOR_LIVE_WRITES_ENABLED: 'false'
+  AI_HOSTED_PROVIDERS_ENABLED: 'false'
+  OLLAMA_ENABLED: 'false'
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318/v1/traces}
+  OTEL_TRACES_SAMPLER_RATIO: ${OTEL_TRACES_SAMPLER_RATIO:-1.0}
+  METRICS_SCRAPE_TOKEN: ${METRICS_SCRAPE_TOKEN:?METRICS_SCRAPE_TOKEN is required}
+  METRICS_ADDITIONAL_TRUSTED_HOSTS: api,worker,scheduler
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-flowforge_iso}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-flowforge_iso}
+    ports:
+      - '127.0.0.1:${ISOLATED_POSTGRES_PORT:-15434}:5432'
+    volumes:
+      - isolated_postgres_data:/var/lib/postgresql/data
+    networks:
+      - isolated_net
+    mem_limit: 512m
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-flowforge_iso} -d ${POSTGRES_DB:-flowforge_iso}',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  valkey:
+    image: valkey/valkey:8.1.13-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command: ['valkey-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    volumes:
+      - isolated_valkey_data:/data
+    networks:
+      - isolated_net
+    mem_limit: 192m
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    image: flowforge-ai-migrate:${FLOWFORGE_IMAGE_TAG:-phase10}
+    restart: 'no'
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-flowforge_iso}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-flowforge_iso}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - isolated_net
+    mem_limit: 256m
+
+  api:
+    image: flowforge-ai-api:${FLOWFORGE_IMAGE_TAG:-phase10}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *iso-common-env
+      NODE_OPTIONS: --max-old-space-size=384
+      API_HOST: 0.0.0.0
+      API_PORT: 4000
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:13000,http://127.0.0.1:13000,http://localhost:14000,http://127.0.0.1:14000,http://web:3000,http://api:4000}
+      CSRF_SECRET: ${CSRF_SECRET:?CSRF_SECRET is required}
+      SESSION_COOKIE_NAME: ff_session
+      SESSION_TTL_HOURS: 24
+      SESSION_COOKIE_SECURE: ${ISOLATED_SESSION_COOKIE_SECURE:-false}
+      AUTH_LOGIN_MAX_ATTEMPTS_PER_IP: ${AUTH_LOGIN_MAX_ATTEMPTS_PER_IP:-200}
+      AUTH_LOGIN_MAX_ATTEMPTS_PER_ACCOUNT: ${AUTH_LOGIN_MAX_ATTEMPTS_PER_ACCOUNT:-50}
+      AUTH_REGISTER_MAX_ATTEMPTS_PER_IP: ${AUTH_REGISTER_MAX_ATTEMPTS_PER_IP:-200}
+      WEBHOOK_RATE_LIMIT_MAX_PER_MIN: ${WEBHOOK_RATE_LIMIT_MAX_PER_MIN:-60}
+      AI_GLOBAL_MAX_REQUESTS_PER_HOUR: ${AI_GLOBAL_MAX_REQUESTS_PER_HOUR:-500}
+      AI_GLOBAL_MAX_TOKENS_PER_HOUR: ${AI_GLOBAL_MAX_TOKENS_PER_HOUR:-500000}
+      AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR: ${AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR:-300}
+      AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR: ${AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR:-300000}
+      MCP_SERVER_ENABLED: 'true'
+    ports:
+      - '127.0.0.1:${ISOLATED_API_PORT:-14000}:4000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - isolated_net
+    mem_limit: 512m
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  worker:
+    image: flowforge-ai-worker:${FLOWFORGE_IMAGE_TAG:-phase10}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *iso-common-env
+      NODE_OPTIONS: --max-old-space-size=256
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_MAX_CONCURRENCY_PER_WORKSPACE: ${WORKER_MAX_CONCURRENCY_PER_WORKSPACE:-2}
+      WORKER_LEASE_DURATION_MS: ${WORKER_LEASE_DURATION_MS:-6000}
+      WORKER_HEARTBEAT_INTERVAL_MS: ${WORKER_HEARTBEAT_INTERVAL_MS:-2000}
+      WORKER_DEFAULT_NODE_TIMEOUT_MS: ${WORKER_DEFAULT_NODE_TIMEOUT_MS:-15000}
+      WORKER_MAX_ATTEMPTS: 3
+      AI_GLOBAL_MAX_REQUESTS_PER_HOUR: ${AI_GLOBAL_MAX_REQUESTS_PER_HOUR:-500}
+      AI_GLOBAL_MAX_TOKENS_PER_HOUR: ${AI_GLOBAL_MAX_TOKENS_PER_HOUR:-500000}
+      AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR: ${AI_DEFAULT_WORKSPACE_MAX_REQUESTS_PER_HOUR:-300}
+      AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR: ${AI_DEFAULT_WORKSPACE_MAX_TOKENS_PER_HOUR:-300000}
+      MCP_SERVER_ENABLED: 'true'
+      METRICS_BIND_HOST: 0.0.0.0
+      METRICS_ALLOW_SELF_IP_HOST: 'true'
+      WORKER_METRICS_PORT: 9464
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - isolated_net
+    mem_limit: 384m
+
+  scheduler:
+    image: flowforge-ai-scheduler:${FLOWFORGE_IMAGE_TAG:-phase10}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *iso-common-env
+      NODE_OPTIONS: --max-old-space-size=256
+      SCHEDULER_OUTBOX_POLL_INTERVAL_MS: ${SCHEDULER_OUTBOX_POLL_INTERVAL_MS:-250}
+      SCHEDULER_RECOVERY_INTERVAL_MS: ${SCHEDULER_RECOVERY_INTERVAL_MS:-1500}
+      SCHEDULER_RECONCILE_INTERVAL_MS: ${SCHEDULER_RECONCILE_INTERVAL_MS:-2500}
+      SCHEDULER_TRIGGER_POLL_INTERVAL_MS: ${SCHEDULER_TRIGGER_POLL_INTERVAL_MS:-1000}
+      SCHEDULER_OUTBOX_BATCH_SIZE: ${SCHEDULER_OUTBOX_BATCH_SIZE:-50}
+      SCHEDULER_CLAIM_TTL_MS: ${SCHEDULER_CLAIM_TTL_MS:-10000}
+      SCHEDULER_RECONCILE_GRACE_MS: ${SCHEDULER_RECONCILE_GRACE_MS:-4000}
+      METRICS_BIND_HOST: 0.0.0.0
+      SCHEDULER_METRICS_PORT: 9465
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - isolated_net
+    mem_limit: 384m
+
+  web:
+    image: flowforge-ai-web:${FLOWFORGE_IMAGE_TAG:-phase10}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=384
+      API_INTERNAL_BASE_URL: http://api:4000
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:13000
+    ports:
+      - '127.0.0.1:${ISOLATED_WEB_PORT:-13000}:3000'
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - isolated_net
+    mem_limit: 512m
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - '127.0.0.1:${ISOLATED_JAEGER_PORT:-16687}:16686'
+    networks:
+      - isolated_net
+    mem_limit: 256m
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:16686/ || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=2d'
+      - '--web.enable-lifecycle'
+    ports:
+      - '127.0.0.1:${ISOLATED_PROMETHEUS_PORT:-19090}:9090'
+    volumes:
+      - ./monitoring/prometheus/prometheus.container.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./monitoring/prometheus/.metrics_scrape_token.isolated:/run/secrets/metrics_scrape_token:ro
+      - isolated_prometheus_data:/prometheus
+    networks:
+      - isolated_net
+    mem_limit: 256m
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:9090/-/ready || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: ['monitoring']
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "ERROR: GRAFANA_ADMIN_PASSWORD must be set before starting monitoring." >&2
+          exit 1
+        fi
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-flowforge_ops}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+    ports:
+      - '127.0.0.1:${ISOLATED_GRAFANA_PORT:-13001}:3000'
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - isolated_grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - isolated_net
+    mem_limit: 256m
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:3000/api/health || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  isolated_postgres_data:
+  isolated_valkey_data:
+  isolated_prometheus_data:
+  isolated_grafana_data:
+
+networks:
+  isolated_net:
+    driver: bridge

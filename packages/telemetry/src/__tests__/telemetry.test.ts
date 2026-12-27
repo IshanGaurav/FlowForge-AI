@@ -300,6 +300,123 @@ describe('Phase 9 Telemetry: Redaction, OpenTelemetry Tracing & Prometheus Metri
         nodeEnv: 'production',
       }),
     ).toEqual({ allowed: true });
+
+    // Docker service hostnames (e.g. api:4000) are rejected by default,
+    // allowed ONLY when explicitly allowlisted AND authenticated with valid Bearer token.
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: 'api:4000', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.18.0.5',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: 'api:4000' },
+        remoteAddress: '172.18.0.5',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        additionalTrustedHosts: ['api', 'worker', 'scheduler'],
+      }),
+    ).toMatchObject({ allowed: false, status: 401 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: 'api:4000', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.18.0.5',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        additionalTrustedHosts: ['api', 'worker', 'scheduler'],
+      }),
+    ).toEqual({ allowed: true });
+    // Invalid wildcard/malformed additional hostnames must be ignored.
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: 'evil.example.com:4000', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.18.0.5',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        additionalTrustedHosts: ['*.example.com', 'bad host'],
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
+
+    // Multi-replica dns_sd_configs self-IP Host validation:
+    // Rejected by default; allowed ONLY when allowSelfIpHost=true AND Host matches localAddress
+    // AND localAddress is RFC1918 AND valid Bearer token is presented AND zero forbidden headers.
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: '172.19.0.7:9464', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.19.0.3',
+        localAddress: '::ffff:172.19.0.7',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: false,
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: '172.19.0.7:9464', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.19.0.3',
+        localAddress: '::ffff:172.19.0.7',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: true,
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: '172.19.0.99:9464', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.19.0.3',
+        localAddress: '::ffff:172.19.0.7',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: true,
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: '203.0.113.10:9464', authorization: 'Bearer valid-scrape-token' },
+        remoteAddress: '172.19.0.3',
+        localAddress: '203.0.113.10',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: true,
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: { host: '172.19.0.7:9464' },
+        remoteAddress: '172.19.0.3',
+        localAddress: '::ffff:172.19.0.7',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: true,
+      }),
+    ).toMatchObject({ allowed: false, status: 401 });
+    expect(
+      authorizeMetricsScrapeRequest({
+        headers: {
+          host: '172.19.0.7:9464',
+          authorization: 'Bearer valid-scrape-token',
+          'x-forwarded-for': '127.0.0.1',
+        },
+        remoteAddress: '172.19.0.3',
+        localAddress: '::ffff:172.19.0.7',
+        expectedToken: 'valid-scrape-token',
+        bindHost: '0.0.0.0',
+        nodeEnv: 'production',
+        allowSelfIpHost: true,
+      }),
+    ).toMatchObject({ allowed: false, status: 403 });
   });
 
   it('redacts AI provider and connector error canaries across URLs, query params, and nested errors, and creates valid retry Span Links', () => {

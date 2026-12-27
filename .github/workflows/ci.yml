@@ -337,3 +337,51 @@ jobs:
             exit 1
           fi
           E2E_BASE_URL=http://127.0.0.1:3000 pnpm run test:e2e
+
+  container-build-and-smoke:
+    name: Container Build & Isolated Compose Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [quality, secret-scan]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+
+      - name: Generate disposable isolated deployment secrets
+        run: |
+          node scripts/generate-deploy-env.mjs --out .env.isolated --token-file infra/monitoring/prometheus/.metrics_scrape_token.isolated
+          while IFS='=' read -r key val; do
+            case "$key" in
+              POSTGRES_PASSWORD|CSRF_SECRET|CREDENTIAL_ENCRYPTION_KEYS|METRICS_SCRAPE_TOKEN|GRAFANA_ADMIN_PASSWORD)
+                echo "::add-mask::${val}"
+                ;;
+            esac
+          done < .env.isolated
+
+      - name: Build all 5 production container images
+        run: docker compose --env-file .env.isolated -f docker-compose.full.yml build
+
+      - name: Boot isolated stack and run full runtime-proxy smoke check
+        run: |
+          trap 'docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml --profile monitoring down -v --remove-orphans || true' EXIT
+          docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml up -d
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:14000/api/v1/health/ready >/dev/null && curl -sf http://127.0.0.1:13000/login >/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml ps
+            docker compose -p flowforge-isolated --env-file .env.isolated -f infra/docker-compose.isolated.yml logs --tail=80
+            exit 1
+          fi
+          SMOKE_WEB_URL=http://127.0.0.1:13000 node benchmarks/smoke-deployment.mjs

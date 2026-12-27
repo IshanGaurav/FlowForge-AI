@@ -1,0 +1,46 @@
+# Version control & editor metadata
+.git
+.github
+.gitignore
+.gitattributes
+.editorconfig
+.vscode
+.idea
+
+# Dependencies & caches (reinstalled deterministically via pnpm --frozen-lockfile)
+node_modules
+**/node_modules
+.pnpm-store
+
+# Build outputs & generated artifacts (rebuilt inside Docker)
+dist
+**/dist
+.next
+**/.next
+out
+*.tsbuildinfo
+packages/database/src/generated
+
+# Secrets, local env files & credentials (NEVER bake into images)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+infra/monitoring/prometheus/.metrics_scrape_token*
+
+# Tests, reports, benchmarks & documentation
+coverage
+test-results
+playwright-report
+packages/agent/eval-reports
+benchmarks/results
+e2e
+docs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+tmp

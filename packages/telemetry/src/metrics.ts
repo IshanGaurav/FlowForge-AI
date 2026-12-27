@@ -429,6 +429,25 @@ const TRUSTED_SCRAPE_HOSTNAMES = new Set([
   'host.docker.internal',
 ]);
 
+const RFC1123_HOSTNAME_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+export function parseTrustedScrapeHostnames(entries: readonly string[] | undefined): Set<string> {
+  const allowed = new Set(TRUSTED_SCRAPE_HOSTNAMES);
+  if (!entries) return allowed;
+  for (const raw of entries) {
+    const normalized = raw.trim().toLowerCase();
+    if (
+      normalized.length > 0 &&
+      normalized.length <= 253 &&
+      RFC1123_HOSTNAME_REGEX.test(normalized)
+    ) {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
 function parseHostnameFromHostHeader(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase();
   if (trimmed.startsWith('[')) {
@@ -462,12 +481,24 @@ const FORBIDDEN_SCRAPE_HEADERS = [
   'sec-fetch-mode',
 ] as const;
 
+function normalizeIpAddress(rawIp: string | undefined): string | null {
+  if (!rawIp) return null;
+  const normalized = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^::ffff:/, '');
+  return normalized.length > 0 ? normalized : null;
+}
+
 export interface MetricsScrapeAuthInput {
   readonly headers: Record<string, string | string[] | undefined>;
   readonly remoteAddress: string | undefined;
+  readonly localAddress?: string;
   readonly expectedToken: string;
   readonly bindHost: string;
   readonly nodeEnv?: string;
+  readonly additionalTrustedHosts?: readonly string[];
+  readonly allowSelfIpHost?: boolean;
 }
 
 export type MetricsScrapeAuthResult =
@@ -500,10 +531,17 @@ export function authorizeMetricsScrapeRequest(
     }
   }
 
+  const trustedHosts = parseTrustedScrapeHostnames(input.additionalTrustedHosts);
   const hostHeader = getHeaderValue(input.headers, 'host');
   if (typeof hostHeader === 'string' && hostHeader.trim().length > 0) {
     const hostname = parseHostnameFromHostHeader(hostHeader);
-    if (!TRUSTED_SCRAPE_HOSTNAMES.has(hostname)) {
+    const selfIp = normalizeIpAddress(input.localAddress);
+    const isExactPrivateSelfIp =
+      input.allowSelfIpHost === true &&
+      selfIp !== null &&
+      hostname === selfIp &&
+      isPrivateScrapeAddress(selfIp);
+    if (!trustedHosts.has(hostname) && !isExactPrivateSelfIp) {
       return {
         allowed: false,
         status: 403,
@@ -556,6 +594,8 @@ export interface LoopbackMetricsServerOptions {
   readonly host?: string;
   readonly token?: string;
   readonly nodeEnv?: string;
+  readonly additionalTrustedHosts?: readonly string[];
+  readonly allowSelfIpHost?: boolean;
   readonly metrics: FlowForgeMetrics;
   readonly logger: Logger;
 }
@@ -576,9 +616,12 @@ export async function startLoopbackMetricsServer(
     const auth = authorizeMetricsScrapeRequest({
       headers: req.headers,
       remoteAddress: req.socket.remoteAddress,
+      localAddress: req.socket.localAddress,
       expectedToken,
       bindHost: host,
       nodeEnv: options.nodeEnv,
+      additionalTrustedHosts: options.additionalTrustedHosts,
+      allowSelfIpHost: options.allowSelfIpHost,
     });
     if (!auth.allowed) {
       res.statusCode = auth.status;

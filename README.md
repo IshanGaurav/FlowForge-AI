@@ -2,8 +2,8 @@
 
 An original, self-hostable engineering-operations **Agentic Workflow and Execution Platform** built as a production-oriented software engineering portfolio project.
 
-> **Current Phase:** **Phase 9 — Security, Observability, Monitoring & AI Evaluation.**
-> Implemented (in addition to Phases 2–8.1): OpenTelemetry v3 distributed tracing (`@flowforge/telemetry`) with validated W3C `traceparent` persistence & `API -> Outbox -> Worker` propagation (Migration #9, parent-child on attempt 1, Span Links on retries, `FaultIsolatingExporter`); recursive secret redaction across logs, errors, and span attributes; bounded-cardinality Prometheus metrics & protected `GET /api/v1/metrics` + optional loopback-only Docker Compose `monitoring` profile (`jaegertracing/jaeger:2.9.0`, `prom/prometheus:v3.5.0`, `grafana/grafana:12.1.1`) with auto-provisioned dashboards & alerts; workspace-scoped `/api/v1/workspaces/:wid/observability/{summary,evaluation}` & activated `/observability` UI with explicit success-rate denominator and mock-vs-live AI separation; preserved `dataset-v1.json` (30 cases) + expanded `dataset-v2.json` (126 cases: `triage=107, adv=13, report=6`) with unit-tested `computeClassificationStatistics`, safety-only CI gates, and explicit `LIVE MODEL QUALITY: NOT VERIFIED` disclosure; critical engine coverage gate (`pnpm test:coverage:engine`, >= 80% statements/lines/functions); and STRIDE [Threat Model](docs/threat-model.md).
+> **Current Phase:** **Phase 10 — Performance Benchmarking, Scalability, Docker Containerization & Deployment.**
+> Implemented (in addition to Phases 2–9.1): Multi-stage non-root Docker images (`migrate`, `api`, `worker`, `scheduler`, `web`) pinned to `node:24.24.0-slim` and `pnpm@12.30.1` (`infra/docker/Dockerfile`); runtime same-origin Next.js API proxy (`apps/web/src/app/api/v1/[...path]/route.ts`); explicitly allowlisted container-network Prometheus scraping (`METRICS_ADDITIONAL_TRUSTED_HOSTS`); canonical full-stack Compose (`docker-compose.full.yml`) and strictly isolated benchmark/recovery Compose (`infra/docker-compose.isolated.yml`) leaving host dev (`docker-compose.yml`) untouched; reproducible local `grafana/k6:1.0.0` benchmark suite (`benchmarks/`) and container-level recovery experiments A–D; disposable PostgreSQL backup/restore verification; Trivy container image security scanning; and CI `container-build-and-smoke` validation.
 > Real **live external writes** (`CONNECTOR_LIVE_WRITES_ENABLED=false`), hosted AI providers (`AI_HOSTED_PROVIDERS_ENABLED=false`), local Ollama (`OLLAMA_ENABLED=false`), and OpenTelemetry export (`OTEL_ENABLED=false`) remain disabled by default under the **INR 0** policy.
 > External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 
@@ -117,6 +117,12 @@ Visit:
 | `pnpm db:migrate:status`              | Verify Prisma migration status against the configured database           |
 | `pnpm db:seed`                        | Run idempotent dev-only seed (fails closed outside `development`/`test`) |
 | `pnpm queue:smoke`                    | Execute real BullMQ ↔ Valkey enqueue/consume smoke test                  |
+| `pnpm docker:build`                   | Build all 5 production container targets (`docker-compose.full.yml`)     |
+| `pnpm docker:isolated:env`            | Generate random isolated secrets without printing values                 |
+| `pnpm docker:isolated:up`             | Start strictly isolated containerized stack (`13000`/`14000`/`15434`)    |
+| `pnpm docker:isolated:down`           | Stop and remove isolated stack containers and volumes                    |
+| `pnpm bench:run`                      | Run local `grafana/k6:1.0.0` Scenarios 1–6 against `flowforge-isolated`  |
+| `pnpm bench:recovery`                 | Run container-level failure & recovery Experiments A–D                   |
 
 ## Documentation
 
@@ -134,9 +140,12 @@ Visit:
 - [Observability & Monitoring Guide](docs/observability.md)
 - [Offline AI Evaluation Guide](docs/ai-evaluation.md)
 - [Phase 9 Verification Report](docs/phase-9-verification.md)
+- [Deployment Guide (Phase 10)](docs/deployment.md)
+- [Performance Benchmarks & Recovery Report (Phase 10)](docs/benchmarks.md)
+- [Phase 10 Verification Report](docs/phase-10-verification.md)
 - [Architectural Decision Records](docs/decisions/)
 
-## Known Limitations (Phase 9)
+## Known Limitations (Phase 10)
 
 - External email verification, password recovery via email, and enterprise SSO are **not** implemented (strict zero-cost policy).
 - **LIVE MODEL QUALITY: NOT VERIFIED.** Automated agent evaluation uses deterministic mock responses (`flowforge-mock-triage-v1`); real Gemini, Groq, and Ollama quality requires explicitly enabled free-tier credentials.

@@ -1,6 +1,6 @@
-# FlowForge AI — Architecture (Phase 9 Baseline)
+# FlowForge AI — Architecture (Phase 10 Baseline)
 
-This document aligns the implemented Phase 5 repository with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md).
+This document aligns the implemented repository (Phases 2–10) with the approved [Phase 1 Specification](FlowForge_AI_Phase_1_Specification.md). See [deployment.md](deployment.md) for container topology and [benchmarks.md](benchmarks.md) for measured performance/recovery results.
 
 ## 1. System Topology
 

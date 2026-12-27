@@ -124,6 +124,16 @@ export default tseslint.config(
     },
   },
   {
+    files: ['benchmarks/**/*.js'],
+    languageOptions: {
+      globals: {
+        __ENV: 'readonly',
+        __VU: 'readonly',
+        __ITER: 'readonly',
+      },
+    },
+  },
+  {
     files: ['**/*.{js,cjs,mjs}'],
     rules: {
       '@typescript-eslint/no-require-imports': 'off',
