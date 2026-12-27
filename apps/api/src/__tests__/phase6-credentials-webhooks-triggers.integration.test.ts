@@ -159,7 +159,7 @@ describe('Phase 6 Credentials, Webhooks, Triggers, RBAC & Live-Write Gate (integ
       .send({ email: editor.email, role: 'EDITOR' })
       .expect(201);
 
-    const secretToken = `ghp_fixture_${randomUUID().replace(/-/g, '')}`;
+    const secretToken = `flowforge-fixture-token-${randomUUID().replace(/-/g, '')}`;
 
     // EDITOR cannot create or list full credentials
     await request(app.getHttpServer())
@@ -237,7 +237,7 @@ describe('Phase 6 Credentials, Webhooks, Triggers, RBAC & Live-Write Gate (integ
     expect(testRes.body.status).toBe('connected');
 
     // Rotate secret
-    const rotatedSecret = `ghp_rotated_${randomUUID().replace(/-/g, '')}`;
+    const rotatedSecret = `flowforge-rotated-token-${randomUUID().replace(/-/g, '')}`;
     const rotRes = await request(app.getHttpServer())
       .patch(`/api/v1/workspaces/${owner.workspaceId}/credentials/${credId}`)
       .set('Origin', TRUSTED_ORIGIN)
@@ -277,7 +277,7 @@ describe('Phase 6 Credentials, Webhooks, Triggers, RBAC & Live-Write Gate (integ
         label: 'Live GH Token',
         isFixture: false,
         metadata: { allowedRepos: ['acme/demo'] },
-        secret: { token: 'ghp_live_placeholder_token_12345' },
+        secret: { token: 'flowforge-test-live-gate-placeholder' },
       })
       .expect(201);
     const liveCredId = liveCredRes.body.id as string;
@@ -364,7 +364,7 @@ describe('Phase 6 Credentials, Webhooks, Triggers, RBAC & Live-Write Gate (integ
 
   it('verifies GitHub webhook HMAC raw body, dedupe, digest conflict, size cap, and multi-target fan-out', async () => {
     const owner = await registerUser('p6-wh-owner');
-    const webhookSecret = `whsec_${randomBytes(24).toString('hex')}`;
+    const webhookSecret = `flowforge-test-webhook-secret-${randomBytes(16).toString('hex')}`;
 
     const whCredRes = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${owner.workspaceId}/credentials`)
@@ -509,7 +509,7 @@ describe('Phase 6 Credentials, Webhooks, Triggers, RBAC & Live-Write Gate (integ
 
   it('enforces missing repo/installationId checks, concurrent duplicate webhook dedupe, trigger pinning/rebind, key rotation metadata, and manual read-only reconcile', async () => {
     const owner = await registerUser('p6-acc-owner');
-    const webhookSecret = `whsec_${randomBytes(24).toString('hex')}`;
+    const webhookSecret = `flowforge-test-webhook-secret-${randomBytes(16).toString('hex')}`;
 
     const connRes = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${owner.workspaceId}/credentials`)

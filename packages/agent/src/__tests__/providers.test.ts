@@ -58,7 +58,11 @@ describe('Phase 7 LLM Provider Abstraction & Zero-Cost Policy (unit)', () => {
     await expect(
       gemini.generate(
         req('gemini', 'gemini-2.5-flash'),
-        { serverEnabled: false, workspaceEnabled: true, apiKey: 'AIzaTestKey123456789012345' },
+        {
+          serverEnabled: false,
+          workspaceEnabled: true,
+          apiKey: 'flowforge-test-placeholder-not-a-real-key',
+        },
         new AbortController().signal,
       ),
     ).rejects.toMatchObject({ category: 'POLICY_BLOCKED' });
@@ -66,7 +70,11 @@ describe('Phase 7 LLM Provider Abstraction & Zero-Cost Policy (unit)', () => {
     await expect(
       gemini.generate(
         req('gemini', 'gemini-2.5-flash'),
-        { serverEnabled: true, workspaceEnabled: false, apiKey: 'AIzaTestKey123456789012345' },
+        {
+          serverEnabled: true,
+          workspaceEnabled: false,
+          apiKey: 'flowforge-test-placeholder-not-a-real-key',
+        },
         new AbortController().signal,
       ),
     ).rejects.toMatchObject({ category: 'POLICY_BLOCKED' });
@@ -188,6 +196,7 @@ describe('Phase 7 LLM Provider Abstraction & Zero-Cost Policy (unit)', () => {
       requestImpl: fakeRequestImpl,
     });
 
+    const syntheticApiKey = 'flowforge-test-placeholder-not-a-real-key';
     const out = await gemini.generate(
       {
         provider: 'gemini',
@@ -199,7 +208,7 @@ describe('Phase 7 LLM Provider Abstraction & Zero-Cost Policy (unit)', () => {
       {
         serverEnabled: true,
         workspaceEnabled: true,
-        apiKey: 'AIzaSecretTestValue1234567890',
+        apiKey: syntheticApiKey,
       },
       new AbortController().signal,
     );
@@ -207,7 +216,7 @@ describe('Phase 7 LLM Provider Abstraction & Zero-Cost Policy (unit)', () => {
     expect(out.isMock).toBe(false);
     expect(out.usage.totalTokens).toBe(15);
     expect(capturedServername).toBe('generativelanguage.googleapis.com');
-    expect(capturedUrl).not.toContain('AIzaSecretTestValue1234567890');
-    expect(capturedHeaders['x-goog-api-key']).toBe('AIzaSecretTestValue1234567890');
+    expect(capturedUrl).not.toContain(syntheticApiKey);
+    expect(capturedHeaders['x-goog-api-key']).toBe(syntheticApiKey);
   });
 });

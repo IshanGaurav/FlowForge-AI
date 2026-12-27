@@ -25,8 +25,8 @@ test.describe.serial('Phase 6 Credentials, Webhooks, Schedules, Effects & Templa
   const ownerEmail = uniqueEmail('p6-e2e-owner');
   const viewerEmail = uniqueEmail('p6-e2e-viewer');
   const ghSecret = 'fixture-gh-token-e2e-never-shown-in-ui';
-  const slackSecret = 'xoxb-fixture-slack-e2e-never-shown';
-  const webhookSecret = 'whsec_e2e_hmac_signing_secret_2026';
+  const slackSecret = 'flowforge-test-slack-e2e-never-shown';
+  const webhookSecret = 'flowforge-test-webhook-e2e-signing-2026';
 
   test('verifies credential vault UI, RBAC, templates, signed webhooks, SSE execution, effects ledger, live-write gate, and mobile layout', async ({
     page,
@@ -257,7 +257,7 @@ test.describe.serial('Phase 6 Credentials, Webhooks, Schedules, Effects & Templa
           label: 'Live GH Gate E2E',
           isFixture: false,
           metadata: { allowedRepos: ['acme/platform'] },
-          secret: { token: 'ghp_live_gate_e2e_placeholder_123' },
+          secret: { token: 'flowforge-test-live-gate-e2e-placeholder' },
         },
       },
     );

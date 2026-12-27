@@ -16,7 +16,7 @@ describe('CredentialCipher AES-256-GCM vault (unit)', () => {
     const keyV1 = generateEncryptionKeyBase64();
     const cipher = CredentialCipher.fromEnv('v1', `v1:${keyV1}`);
 
-    const secret = { token: 'ghp_example_test_token_value' };
+    const secret = { token: 'flowforge-test-placeholder-not-a-real-key' };
     const e1 = cipher.encryptSecret(secret, BASE_CTX);
     const e2 = cipher.encryptSecret(secret, BASE_CTX);
 

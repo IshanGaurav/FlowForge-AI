@@ -151,6 +151,7 @@ describe('Phase 7 AI Policy, Providers, Quotas, LLM Credentials & RBAC API (inte
     expect(usage.body.workspace.maxRequests).toBe(25);
 
     // Store optional GEMINI_API_KEY in encrypted vault (never returned!)
+    const syntheticGeminiKey = 'flowforge-test-placeholder-not-a-real-key';
     const credRes = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${owner.workspaceId}/credentials`)
       .set('Origin', TRUSTED_ORIGIN)
@@ -160,10 +161,10 @@ describe('Phase 7 AI Policy, Providers, Quotas, LLM Credentials & RBAC API (inte
         type: 'GEMINI_API_KEY',
         label: 'Test Gemini Key',
         isFixture: false,
-        secret: { apiKey: 'AIzaTestSecretValueShouldNeverLeak12345' },
+        secret: { apiKey: syntheticGeminiKey },
       })
       .expect(201);
-    expect(JSON.stringify(credRes.body)).not.toContain('AIzaTestSecretValueShouldNeverLeak12345');
+    expect(JSON.stringify(credRes.body)).not.toContain(syntheticGeminiKey);
 
     // Connection test does NOT fake connected when hosted providers are disabled
     const testRes = await request(app.getHttpServer())

@@ -329,7 +329,7 @@ describe('Real External-Effect Crash & Reconciliation Experiment (Phase 6)', () 
 
     slackCredId = randomUUID();
     const slackEnv = cipher.encryptSecret(
-      { botToken: 'xoxb-fixture-slack-crash' },
+      { botToken: 'flowforge-test-slack-crash-fixture' },
       { workspaceId, credentialId: slackCredId, type: 'SLACK_BOT_TOKEN' },
     );
     await prisma.credential.create({

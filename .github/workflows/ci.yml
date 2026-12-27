@@ -53,11 +53,36 @@ jobs:
       - name: Run unit tests
         run: pnpm run test
 
+  secret-scan:
+    name: Secret Scanning (Gitleaks v8.30.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.30.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+          cache: 'pnpm'
+
+      - name: Run repository secret scan
+        run: pnpm security:secrets
+
   integration-and-build:
     name: Integration Tests & Application Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: quality
+    needs: [quality, secret-scan]
 
     services:
       postgres:

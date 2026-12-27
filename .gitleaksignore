@@ -1,0 +1,35 @@
+# FlowForge AI — Historical Synthetic Test Fixture Allowlist
+#
+# These 15 fingerprints are exact immutable commits predating Phase 7.1.
+# Every single entry below was audited offline with Gitleaks v8.30.1 and
+# confirmed to be a synthetic test placeholder (never a real credential).
+# Git history is intentionally NOT rewritten. All working-tree files have
+# been remediated, and `pnpm security:secrets` runs WITHOUT this ignore file
+# against the working tree so NO new secret-shaped literal can ever be added.
+
+# Commit 9c34910 (Phase 7): synthetic Gemini vault placeholder (replaced in Phase 7.1)
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-ai-api.integration.test.ts:gcp-api-key:163
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-ai-api.integration.test.ts:gcp-api-key:166
+
+# Commit 9c34910 (Phase 7): synthetic redaction & webhook test placeholders (remediated in Phase 7.1)
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:generic-api-key:686
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:generic-api-key:694
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:generic-api-key:799
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:groq-api-key:686
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:groq-api-key:694
+9c34910eeedfb68876553e3f3ae70ec05959613e:apps/api/src/__tests__/phase7-review-acceptance.integration.test.ts:groq-api-key:705
+9c34910eeedfb68876553e3f3ae70ec05959613e:packages/agent/src/__tests__/security-and-eval.test.ts:groq-api-key:22
+9c34910eeedfb68876553e3f3ae70ec05959613e:packages/agent/src/__tests__/security-and-eval.test.ts:groq-api-key:26
+
+# Commit 9c34910 (Phase 7): synthetic Gemini policy-blocked unit-test placeholder (replaced in Phase 7.1)
+9c34910eeedfb68876553e3f3ae70ec05959613e:packages/agent/src/__tests__/providers.test.ts:generic-api-key:61
+9c34910eeedfb68876553e3f3ae70ec05959613e:packages/agent/src/__tests__/providers.test.ts:generic-api-key:69
+
+# Commit 7c5ffd3 (Phase 6): synthetic E2E live-write gate placeholder (replaced in Phase 7.1)
+7c5ffd35524688285519a7041edee0fb6cf52f1d:e2e/phase6-integrations.spec.ts:generic-api-key:260
+
+# Commit d8e5e20 (Phase 3): synthetic CSRF env unit-test placeholder (replaced in Phase 7.1)
+d8e5e20080adf53e13ed6c0140b3f729c9877c01:apps/api/src/__tests__/env.unit.test.ts:generic-api-key:14
+
+# Commit 90e33c6 (Phase 2): synthetic DB URL redaction unit-test placeholder (replaced in Phase 7.1)
+90e33c6abf2c6b10a5b82baa445fdf72e45e65ac:apps/api/src/__tests__/env.unit.test.ts:generic-api-key:23

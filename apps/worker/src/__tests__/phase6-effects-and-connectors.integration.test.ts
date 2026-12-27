@@ -141,7 +141,7 @@ describe('Phase 6 Connectors, External Effect Ledger, Quotas & NEEDS_REVIEW (int
     slackFixtureCredId = await createCred(
       'SLACK_BOT_TOKEN',
       'Slack Fixture',
-      { botToken: 'xoxb-fixture-token-value' },
+      { botToken: 'flowforge-test-slack-fixture-token' },
       { allowedChannels: ['#engineering'] },
       true,
     );
@@ -265,7 +265,7 @@ describe('Phase 6 Connectors, External Effect Ledger, Quotas & NEEDS_REVIEW (int
     const outboxRows = await prisma.outbox.findMany({ where: { runId: run.id } });
     const serializedAudit = JSON.stringify({ events, outboxRows });
     expect(serializedAudit).not.toContain('fixture-gh-token-value');
-    expect(serializedAudit).not.toContain('xoxb-fixture-token-value');
+    expect(serializedAudit).not.toContain('flowforge-test-slack-fixture-token');
   });
 
   it('enforces live-write gate inside worker, prevents concurrent duplicate writes, and never masks unresolved effects during cancellation', async () => {
@@ -274,7 +274,7 @@ describe('Phase 6 Connectors, External Effect Ledger, Quotas & NEEDS_REVIEW (int
     const liveCredId = await createCred(
       'GITHUB_TOKEN',
       'Direct Worker Live Gate',
-      { token: 'ghp_never_sent_live_token_1234' },
+      { token: 'flowforge-test-live-gate-never-sent' },
       { allowedRepos: ['acme/demo'] },
       false,
     );

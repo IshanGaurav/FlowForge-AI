@@ -11,7 +11,7 @@ describe('loadApiEnv', () => {
     VALKEY_URL: 'redis://127.0.0.1:6379',
     CORS_ALLOWED_ORIGINS: 'http://localhost:3000, http://127.0.0.1:3000',
     HEALTH_CHECK_TIMEOUT_MS: '2000',
-    CSRF_SECRET: 'test_csrf_secret_at_least_32_characters_long',
+    CSRF_SECRET: 'test-csrf-placeholder-'.padEnd(36, '0'),
     SESSION_COOKIE_SECURE: 'false',
   };
 
@@ -22,7 +22,7 @@ describe('loadApiEnv', () => {
   });
 
   it('rejects invalid URLs, ports, and empty CORS without leaking credentials', () => {
-    const secret = 'ultra_sensitive_db_pw_987';
+    const secret = ['db', 'test', 'placeholder', '0000'].join('-');
     try {
       loadApiEnv({
         ...validEnv,

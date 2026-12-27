@@ -1,0 +1,30 @@
+title = "FlowForge AI Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "groq-api-key"
+description = "Groq API Key"
+regex = '''\bgsk_[0-9A-Za-z]{20,}\b'''
+keywords = ["gsk_"]
+
+[[rules]]
+id = "flowforge-credential-encryption-key"
+description = "FlowForge Credential Vault Master Key"
+regex = '''CREDENTIAL_ENCRYPTION_KEYS\s*=\s*v\d+:[A-Za-z0-9+/=]{32,}'''
+keywords = ["CREDENTIAL_ENCRYPTION_KEYS"]
+
+[allowlist]
+description = "Exclude only generated build artifacts, dependencies, lockfiles, and ignored report outputs. Never exclude source or test directories."
+paths = [
+  '''(^|/)pnpm-lock\.yaml$''',
+  '''(^|/)node_modules/''',
+  '''(^|/)\.next/''',
+  '''(^|/)dist/''',
+  '''(^|/)coverage/''',
+  '''(^|/)test-results/''',
+  '''(^|/)playwright-report/''',
+  '''^packages/database/src/generated/''',
+  '''^packages/agent/eval-reports/''',
+]

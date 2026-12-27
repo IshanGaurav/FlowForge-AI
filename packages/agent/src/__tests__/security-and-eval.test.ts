@@ -18,12 +18,15 @@ describe('Phase 7 Security, Prompt-Injection Defense & Offline Evaluation (unit)
   });
 
   it('redacts recognizable API keys, bearer tokens, private keys, and <think> blocks', () => {
-    const raw =
-      '<think>secret chain of thought</think> key=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234 gsk_1234567890abcdefghijklmnop Bearer eyJhbGciOiJIUzI1NiJ9.abcdef';
+    const syntheticGoogleLike = ['AI', 'za', 'SyntheticUnitTestOnly', '0'.repeat(14)].join('');
+    const syntheticGroqLike = ['gsk', '_', 'SyntheticUnitTestOnly', '0'.repeat(10)].join('');
+    const syntheticBearer = ['Bearer ', 'eyJ', 'SyntheticHeaderPayload', '.sig123456'].join('');
+    const raw = `<think>secret chain of thought</think> key=${syntheticGoogleLike} ${syntheticGroqLike} ${syntheticBearer}`;
     const clean = redactSensitiveAgentText(raw);
     expect(clean).not.toContain('secret chain of thought');
-    expect(clean).not.toContain('AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234');
-    expect(clean).not.toContain('gsk_1234567890abcdefghijklmnop');
+    expect(clean).not.toContain(syntheticGoogleLike);
+    expect(clean).not.toContain(syntheticGroqLike);
+    expect(clean).not.toContain('SyntheticHeaderPayload');
     expect(clean).toContain('[REASONING_REDACTED]');
     expect(clean).toContain('[REDACTED_SECRET]');
   });
