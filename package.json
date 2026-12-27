@@ -29,6 +29,7 @@
     "eval:agent:v2": "pnpm --filter @flowforge/agent exec tsx src/eval/eval-cli.ts --dataset v2.0.0",
     "test:coverage:engine": "vitest run --config vitest.unit.config.ts --coverage --coverage.provider=v8 --coverage.include=\"packages/engine/src/**/*.ts\" --coverage.exclude=\"packages/engine/src/**/*.test.ts\" --coverage.exclude=\"packages/engine/src/index.ts\" --coverage.thresholds.statements=80 --coverage.thresholds.lines=80 --coverage.thresholds.functions=80 packages/engine/src/__tests__/",
     "security:secrets": "node scripts/check-secrets.mjs",
+    "hooks:install": "node scripts/install-git-hooks.mjs",
     "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run test",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down",

@@ -47,8 +47,27 @@ function collectTrackedFiles() {
     encoding: 'utf8',
   })
     .split(/\r?\n/)
-    .filter(Boolean)
-    .sort();
+    .filter(Boolean);
+}
+
+function collectUntrackedFiles() {
+  return execFileSync(
+    'git',
+    ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard'],
+    {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    },
+  )
+    .split(/\r?\n/)
+    .filter(Boolean);
+}
+
+function collectWorkingTreeFiles() {
+  const tracked = collectTrackedFiles();
+  const untracked = collectUntrackedFiles();
+  const files = Array.from(new Set([...tracked, ...untracked])).sort();
+  return { files, trackedCount: tracked.length, untrackedCount: untracked.length };
 }
 
 function collectStagedFiles() {
@@ -184,38 +203,112 @@ function detectScannerBackend() {
   return { type: 'docker', version: `v${GITLEAKS_VERSION} (docker digest-pinned)` };
 }
 
-function runGitleaksDir(backend, scanDir) {
-  const args =
-    backend.type === 'local'
-      ? ['dir', scanDir, '--config', CONFIG_PATH, '--redact', '--no-banner']
-      : [
-          'run',
-          '--rm',
-          '-v',
-          `${toDockerPath(scanDir)}:/scan:ro`,
-          '-v',
-          `${toDockerPath(CONFIG_PATH)}:/config/.gitleaks.toml:ro`,
-          GITLEAKS_DOCKER_IMAGE,
-          'dir',
-          '/scan',
-          '--config',
-          '/config/.gitleaks.toml',
-          '--redact',
-          '--no-banner',
-        ];
-
-  const cmd = backend.type === 'local' ? 'gitleaks' : 'docker';
-  const result = spawnSync(cmd, args, {
-    encoding: 'utf8',
-    stdio: 'inherit',
-  });
-  return result.status ?? 1;
+function normalizeFindingPath(rawFile, scanDirPrefix) {
+  let normalized = String(rawFile ?? '').replace(/\\/g, '/');
+  const prefixes = ['/scan/', '/repo/'];
+  if (scanDirPrefix) {
+    const cleanPrefix = scanDirPrefix.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+    prefixes.unshift(cleanPrefix);
+  }
+  for (const prefix of prefixes) {
+    if (normalized.startsWith(prefix)) {
+      normalized = normalized.slice(prefix.length);
+      break;
+    }
+  }
+  return normalized || 'unknown';
 }
 
-function runGitleaksWorkingTree(backend, trackedFiles) {
+function printRedactedGitleaksReport(reportPath, scanLabel, scanDirPrefix) {
+  if (!fs.existsSync(reportPath)) {
+    return;
+  }
+  let findings;
+  try {
+    const raw = fs.readFileSync(reportPath, 'utf8').trim();
+    findings = raw ? JSON.parse(raw) : [];
+  } catch {
+    console.error(`[secret-scan] Unable to parse redacted JSON report for ${scanLabel}.`);
+    return;
+  }
+  if (!Array.isArray(findings) || findings.length === 0) {
+    return;
+  }
+  console.error(
+    `[secret-scan] Redacted diagnostic findings for ${scanLabel} (${findings.length}):`,
+  );
+  for (const item of findings) {
+    const file = normalizeFindingPath(item?.File, scanDirPrefix);
+    const line = item?.StartLine ?? '?';
+    const rule = item?.RuleID ?? 'unknown';
+    const entropy = typeof item?.Entropy === 'number' ? item.Entropy.toFixed(6) : '?';
+    const commitPart = item?.Commit ? ` commit=${item.Commit}` : '';
+    const fingerprint = item?.Fingerprint ?? 'unknown';
+    console.error(
+      `  - ${file}:${line} rule=${rule} entropy=${entropy}${commitPart} fingerprint=${fingerprint} secret=[REDACTED]`,
+    );
+  }
+}
+
+function runGitleaksDir(backend, scanDir, scanLabel) {
+  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowforge-secret-report-'));
+  const reportPath = path.join(reportDir, 'report.json');
+  try {
+    const args =
+      backend.type === 'local'
+        ? [
+            'dir',
+            scanDir,
+            '--config',
+            CONFIG_PATH,
+            '--redact=100',
+            '--no-banner',
+            '--report-format',
+            'json',
+            '--report-path',
+            reportPath,
+          ]
+        : [
+            'run',
+            '--rm',
+            '-v',
+            `${toDockerPath(scanDir)}:/scan:ro`,
+            '-v',
+            `${toDockerPath(CONFIG_PATH)}:/config/.gitleaks.toml:ro`,
+            '-v',
+            `${toDockerPath(reportDir)}:/report`,
+            GITLEAKS_DOCKER_IMAGE,
+            'dir',
+            '/scan',
+            '--config',
+            '/config/.gitleaks.toml',
+            '--redact=100',
+            '--no-banner',
+            '--report-format',
+            'json',
+            '--report-path',
+            '/report/report.json',
+          ];
+
+    const cmd = backend.type === 'local' ? 'gitleaks' : 'docker';
+    const result = spawnSync(cmd, args, {
+      encoding: 'utf8',
+      stdio: 'inherit',
+    });
+    const status = result.status ?? 1;
+    if (status !== 0) {
+      printRedactedGitleaksReport(reportPath, scanLabel, scanDir);
+    }
+    return status;
+  } finally {
+    fs.rmSync(reportDir, { recursive: true, force: true });
+  }
+}
+
+function runGitleaksWorkingTree(backend, workingTreeFiles) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowforge-secret-scan-wt-'));
   try {
-    for (const relPath of trackedFiles) {
+    for (const relPath of workingTreeFiles) {
       if (relPath === '.gitleaksignore' || relPath === 'pnpm-lock.yaml') {
         continue;
       }
@@ -231,7 +324,7 @@ function runGitleaksWorkingTree(backend, trackedFiles) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(src, dest);
     }
-    return runGitleaksDir(backend, tmpDir);
+    return runGitleaksDir(backend, tmpDir, 'working-tree');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -257,7 +350,7 @@ function runGitleaksStagedIndex(backend, stagedFiles) {
     if (scannedCount === 0) {
       return { status: 0, scannedCount: 0 };
     }
-    const status = runGitleaksDir(backend, tmpDir);
+    const status = runGitleaksDir(backend, tmpDir, 'staged-index');
     return { status, scannedCount };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -265,40 +358,60 @@ function runGitleaksStagedIndex(backend, stagedFiles) {
 }
 
 function runGitleaksGitHistory(backend) {
-  const args =
-    backend.type === 'local'
-      ? [
-          'git',
-          REPO_ROOT,
-          '--config',
-          CONFIG_PATH,
-          '--gitleaks-ignore-path',
-          IGNORE_PATH,
-          '--redact',
-          '--no-banner',
-        ]
-      : [
-          'run',
-          '--rm',
-          '-v',
-          `${toDockerPath(REPO_ROOT)}:/repo:ro`,
-          GITLEAKS_DOCKER_IMAGE,
-          'git',
-          '/repo',
-          '--config',
-          '/repo/.gitleaks.toml',
-          '--gitleaks-ignore-path',
-          '/repo/.gitleaksignore',
-          '--redact',
-          '--no-banner',
-        ];
+  const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowforge-secret-report-git-'));
+  const reportPath = path.join(reportDir, 'report.json');
+  try {
+    const args =
+      backend.type === 'local'
+        ? [
+            'git',
+            REPO_ROOT,
+            '--config',
+            CONFIG_PATH,
+            '--gitleaks-ignore-path',
+            IGNORE_PATH,
+            '--redact=100',
+            '--no-banner',
+            '--report-format',
+            'json',
+            '--report-path',
+            reportPath,
+          ]
+        : [
+            'run',
+            '--rm',
+            '-v',
+            `${toDockerPath(REPO_ROOT)}:/repo:ro`,
+            '-v',
+            `${toDockerPath(reportDir)}:/report`,
+            GITLEAKS_DOCKER_IMAGE,
+            'git',
+            '/repo',
+            '--config',
+            '/repo/.gitleaks.toml',
+            '--gitleaks-ignore-path',
+            '/repo/.gitleaksignore',
+            '--redact=100',
+            '--no-banner',
+            '--report-format',
+            'json',
+            '--report-path',
+            '/report/report.json',
+          ];
 
-  const cmd = backend.type === 'local' ? 'gitleaks' : 'docker';
-  const result = spawnSync(cmd, args, {
-    encoding: 'utf8',
-    stdio: 'inherit',
-  });
-  return result.status ?? 1;
+    const cmd = backend.type === 'local' ? 'gitleaks' : 'docker';
+    const result = spawnSync(cmd, args, {
+      encoding: 'utf8',
+      stdio: 'inherit',
+    });
+    const status = result.status ?? 1;
+    if (status !== 0) {
+      printRedactedGitleaksReport(reportPath, 'git-history', REPO_ROOT);
+    }
+    return status;
+  } finally {
+    fs.rmSync(reportDir, { recursive: true, force: true });
+  }
 }
 
 function main() {
@@ -308,13 +421,13 @@ function main() {
   }
 
   let hasFailure = false;
-  const trackedFiles = collectTrackedFiles();
+  const { files: workingTreeFiles, trackedCount, untrackedCount } = collectWorkingTreeFiles();
   const stagedFiles = collectStagedFiles();
 
   console.log(
-    `[secret-scan] Step 1/4: Fast pattern check across ${trackedFiles.length} tracked file(s) and ${stagedFiles.length} staged index blob(s)...`,
+    `[secret-scan] Step 1/4: Fast pattern check across ${workingTreeFiles.length} working-tree file(s) (${trackedCount} tracked, ${untrackedCount} untracked non-ignored) and ${stagedFiles.length} staged index blob(s)...`,
   );
-  const fastFindings = runFastRegexScan(trackedFiles, stagedFiles);
+  const fastFindings = runFastRegexScan(workingTreeFiles, stagedFiles);
   if (fastFindings.length > 0) {
     console.error(
       `[secret-scan] FAILED: ${fastFindings.length} prohibited secret pattern(s) detected (redacted):`,
@@ -336,9 +449,9 @@ function main() {
   }
 
   console.log(
-    `[secret-scan] Step 2/4: Gitleaks ${backend.version} working-tree scan (no ignore file)...`,
+    `[secret-scan] Step 2/4: Gitleaks ${backend.version} working-tree scan (${workingTreeFiles.length} file(s), no ignore file)...`,
   );
-  const dirStatus = runGitleaksWorkingTree(backend, trackedFiles);
+  const dirStatus = runGitleaksWorkingTree(backend, workingTreeFiles);
   if (dirStatus !== 0) {
     console.error('[secret-scan] FAILED: Gitleaks working-tree scan reported findings.');
     hasFailure = true;

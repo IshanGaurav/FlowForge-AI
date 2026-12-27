@@ -108,14 +108,33 @@ FlowForge AI runs a permanent, zero-cost, offline secret-scanning gate locally a
 pnpm security:secrets
 ```
 
-This script (`scripts/check-secrets.mjs`) performs four sequential checks with **fail-closed** behavior and strict `v8.30.1` version validation in both local CLI and digest-pinned Docker execution modes:
+This script (`scripts/check-secrets.mjs`) performs four sequential checks with **fail-closed** behavior, `100%` redaction (`--redact=100` + structured redacted JSON diagnostics printing only `file`, `line`, `ruleId`, `entropy`, `commit`, and `fingerprint`), and strict `v8.30.1` version validation in both local CLI and digest-pinned Docker execution modes:
 
-1. **Fast regex check** across tracked working-tree files and actual staged Git index blobs (`git show :<path>`) for high-confidence provider token patterns and vault master-key assignments (redacted output only).
-2. **Gitleaks `v8.30.1` working-tree scan** (pinned by version and Docker digest `sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f`) executed **without** `.gitleaksignore`, ensuring current source and test files are completely clean.
+1. **Fast regex check** across **both tracked and untracked non-ignored** working-tree files plus actual staged Git index blobs (`git show :<path>`) for high-confidence provider token patterns and vault master-key assignments (redacted output only).
+2. **Gitleaks `v8.30.1` working-tree scan** (pinned by version and Docker digest `sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f`) covering **both tracked and untracked non-ignored** files (strictly respecting `.gitignore`) and executed **without** `.gitleaksignore`, catching secret-shaped literals in newly added files **before** they are staged or committed.
 3. **Gitleaks `v8.30.1` staged Git index scan** extracting the actual staged index blob bytes (`git show :<path>`) and scanning them with the full `.gitleaks.toml` ruleset **without** `.gitleaksignore`, catching secrets present in the Git index even if removed from the working tree.
-4. **Gitleaks `v8.30.1` full Git history scan** (`fetch-depth: 0` in CI) using `.gitleaks.toml` (default rules + custom Groq & vault-key rules) and a narrowly scoped `.gitleaksignore` containing **only** exact audited historical synthetic test fingerprints.
+4. **Gitleaks `v8.30.1` full Git history scan** (`fetch-depth: 0` in CI) using `.gitleaks.toml` (default rules + custom Groq & vault-key rules) and a narrowly scoped `.gitleaksignore` containing **only** exact audited historical synthetic test fixtures and confirmed prose false positives.
 
 If a local `gitleaks` binary is installed with a version other than `8.30.1`, it is rejected with a warning and the script falls back to the digest-pinned Docker image (or fails closed if unavailable).
+
+### Optional Local Pre-Commit Hook & Fail-Closed Commit Procedure
+
+Install the optional local pre-commit hook (never overwrites an existing `.git/hooks/pre-commit` unless `--force` is passed):
+
+```bash
+pnpm hooks:install
+```
+
+Alternatively, enforce a fail-closed commit manually before every commit:
+
+- **Windows PowerShell:**
+  ```powershell
+  git add <files>; pnpm security:secrets; if ($LASTEXITCODE -eq 0) { git commit -m "<message>" }
+  ```
+- **Linux / macOS (Bash):**
+  ```bash
+  git add <files> && pnpm security:secrets && git commit -m "<message>"
+  ```
 
 **Safe test-fixture authoring rules:**
 

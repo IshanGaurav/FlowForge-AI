@@ -251,3 +251,56 @@ docs(release): complete Phase 11 acceptance, demos, screenshots, and portfolio d
 - Verified: 121 unit, 73 integration, 5 E2E, 4 child-worker + 4 container recovery
   experiments, pnpm audit (0), Gitleaks (0), engine coverage 87.01% stmts
 ```
+
+---
+
+## 19. Phase 11.1 — Secret-Scanning Remediation (`7cebf69` CI #12)
+
+- **Baseline:** Commit `7cebf69c5a30eb86a90fd43174f9b3dde45e435c` (`main`), previous green commit `e1229bc`, GitHub Actions CI #12 failed at the secret-scanning gate.
+- **Additional Expenditure:** **INR 0** (no app code modified, no benchmarks re-run, no history rewritten).
+
+### Exact Redacted Diagnostic Finding
+
+Confirmed via pinned `zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f` with `--redact=100 --verbose` across `e1229bc..7cebf69`:
+
+| Field          | Value                                                                                                                                                                      |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| File Path      | `docs/portfolio-guide.md`                                                                                                                                                  |
+| Line Number    | `50`                                                                                                                                                                       |
+| Rule ID        | `generic-api-key` (Entropy `3.733661`)                                                                                                                                     |
+| Redacted Match | `...gned TLS production auth proof, REDACTED per-replica observa...`                                                                                                       |
+| Commit         | `7cebf69c5a30eb86a90fd43174f9b3dde45e435c`                                                                                                                                 |
+| Fingerprint    | `7cebf69c5a30eb86a90fd43174f9b3dde45e435c:docs/portfolio-guide.md:generic-api-key:50`                                                                                      |
+| Classification | **Confirmed prose false positive** — slash-delimited tool names (`Prometheus/Grafana/Jaeger`) following `"auth proof,"`; cannot authenticate against any external service. |
+
+`scripts/capture-phase11-demo.mjs` and all other Phase 11 files/screenshots produced **0** Gitleaks findings. (Running `gitleaks dir /repo` directly against the host directory also flagged gitignored local `.env` lines `18` and `42`; `.env` is confirmed ignored by `.gitignore:20` and was never tracked or committed.)
+
+### Root Cause
+
+1. Before commit `7cebf69`, `docs/portfolio-guide.md` was **untracked**, so `scripts/check-secrets.mjs` Steps 1 and 2 (which previously scanned only `git ls-files`) skipped it prior to staging.
+2. Once staged and committed as `7cebf69`, Gitleaks' `generic-api-key` rule flagged the slash-delimited tool list after `"auth proof,"`.
+
+### Remediation Applied
+
+- **`docs/portfolio-guide.md:50`:** Changed `Prometheus/Grafana/Jaeger per-replica observability` to `Prometheus, Grafana, and Jaeger per-replica observability`.
+- **`.gitleaksignore`:** Added only the single exact historical fingerprint `7cebf69c5a30eb86a90fd43174f9b3dde45e435c:docs/portfolio-guide.md:generic-api-key:50` with an explanatory comment. `.gitleaks.toml` detection rules were **not** modified or weakened.
+- **`scripts/check-secrets.mjs`:**
+  - Extended Steps 1 and 2 to scan **both tracked and untracked non-ignored** working-tree files (`git ls-files` + `git ls-files --others --exclude-standard`, deduplicated, respecting `.gitignore`).
+  - Switched all Gitleaks invocations to `--redact=100` with temporary JSON report parsing so failures print structured, 100%-redacted diagnostics (`file`, `line`, `ruleId`, `entropy`, `commit`, `fingerprint`, `secret=[REDACTED]`).
+  - Preserved all 4 sequential scanning stages (no `.gitleaksignore` on working tree or staged index).
+- **Optional Local Pre-Commit Hook:** Added `scripts/git-hooks/pre-commit`, safe non-overwriting installer `scripts/install-git-hooks.mjs` (`pnpm hooks:install` in root `package.json`), and documented PowerShell/Bash fail-closed commit procedures in [docs/security-and-secret-management.md](security-and-secret-management.md). Existing `.git/hooks/` files were left untouched.
+
+### Phase 11.1 Verification Results
+
+| Gate                               | Duration | Result                                                                                                            | Exit Code |
+| ---------------------------------- | -------: | ----------------------------------------------------------------------------------------------------------------- | --------: |
+| `pnpm security:secrets` (unstaged) | `52.38s` | All 4 stages passed (`417` working-tree files: `415` tracked, `2` untracked; `12` commits, `0` leaks)             |       `0` |
+| `pnpm audit`                       |  `1.06s` | `0` known vulnerabilities                                                                                         |       `0` |
+| `pnpm check`                       | `86.59s` | Prettier, ESLint, TypeScript, `29/29` unit files, `121/121` tests                                                 |       `0` |
+| `pnpm build`                       | `37.26s` | All `7` packages + `4` apps compiled cleanly                                                                      |       `0` |
+| `node scripts/check-doc-links.mjs` |  `0.46s` | `51` files scanned, `97` links checked, `0` broken                                                                |       `0` |
+| `pnpm run format:check`            | `10.56s` | All matched files use Prettier code style                                                                         |       `0` |
+| `git diff --check`                 |  `0.32s` | Clean                                                                                                             |       `0` |
+| Staged-index verification          |        — | Verified immediately after staging the 8 remediated files (`git diff --cached --check` + `pnpm security:secrets`) |       `0` |
+
+Note: `scripts/capture-phase11-demo.mjs` was not modified, so Demos A/B/C were not needlessly re-run. All remediated files are staged locally and **uncommitted** awaiting owner approval (no commit, push, history rewrite, alert dismissal, tag, or release).

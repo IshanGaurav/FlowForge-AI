@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[pre-commit] Running FlowForge AI secret scan (fail-closed)..."
+if ! pnpm security:secrets; then
+  echo "[pre-commit] Commit aborted: pnpm security:secrets failed. Fix redacted findings before committing." >&2
+  exit 1
+fi

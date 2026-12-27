@@ -33,3 +33,6 @@ d8e5e20080adf53e13ed6c0140b3f729c9877c01:apps/api/src/__tests__/env.unit.test.ts
 
 # Commit 90e33c6 (Phase 2): synthetic DB URL redaction unit-test placeholder (replaced in Phase 7.1)
 90e33c6abf2c6b10a5b82baa445fdf72e45e65ac:apps/api/src/__tests__/env.unit.test.ts:generic-api-key:23
+
+# Commit 7cebf69 (Phase 11): confirmed prose false positive ("Prometheus/Grafana/Jaeger" after "auth proof,") — remediated in Phase 11.1
+7cebf69c5a30eb86a90fd43174f9b3dde45e435c:docs/portfolio-guide.md:generic-api-key:50

@@ -47,7 +47,7 @@ An original, self-hostable engineering-operations automation platform built with
 ### Forward Deployed Engineer (FDE)
 
 - Delivered an end-to-end engineering-operations platform with React Flow visual authoring, signed GitHub webhooks, UTC cron schedules, AES-256-GCM encrypted credentials with zero-downtime key rotation, exact-action approval queues, and live unbuffered SSE execution timelines across 12 Next.js routes.
-- Built reproducible isolated Docker Compose deployment, `pg_dump`/`psql` backup-restore verification, self-signed TLS production auth proof, Prometheus/Grafana/Jaeger per-replica observability, and a 10-minute customer-style demo guide covering AI issue triage, parallel engineering reports, and failure recovery.
+- Built reproducible isolated Docker Compose deployment, `pg_dump`/`psql` backup-restore verification, self-signed TLS production auth proof, Prometheus, Grafana, and Jaeger per-replica observability, and a 10-minute customer-style demo guide covering AI issue triage, parallel engineering reports, and failure recovery.
 - Documented every architectural decision across 23 ADRs, a STRIDE threat model, release runbook, honest benchmarking limitations (including single-workspace vs multi-workspace scaling trade-offs), and a zero-cost security/CI pipeline (Gitleaks + Trivy + Playwright E2E).
 
 ---
